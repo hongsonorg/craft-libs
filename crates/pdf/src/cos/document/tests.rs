@@ -510,7 +510,7 @@ fn kept_jbig2_globals_are_bounded_in_total() {
     }
     let kept = doc.jbig2_globals.lock().unwrap();
     assert_eq!(kept.len(), 2, "two fit in 64 MiB, a third doesn't");
-    assert!(kept.values().all(|g| g.capacity() == g.len()), "what is kept holds no more than it counts");
+    assert!(kept.values().all(|g| g.capacity() == Vec::len(g)), "what is kept holds no more than it counts");
 }
 
 /// Globals whose `/DecodeParms` are given by reference aren't kept: that's another object, so
@@ -1667,13 +1667,13 @@ fn temporary_reader_keeps_file_views_and_evicts_data_of_its_own() {
     let mut reader = doc.object_reader();
     let read = reader.get(ObjRef::new(3, 0));
     let Object::Stream(s) = &*read else { panic!("stream") };
-    assert!(s.raw.shares(&reader.document.data), "no copy of the file's bytes");
+    assert!(s.raw.shares_source(&reader.document.source), "no copy of the file's bytes");
     assert!(reader.document.cache.lock().unwrap().contains_key(&3), "a view costs nothing to keep");
     // Data of its own (decrypted streams, strings) counts: past the budget the cache is
     // cleared after the next read, including a failed one.
     let owned = Object::Stream(crate::cos::Stream::from_raw(Dict::new(), vec![b'y'; ObjectReader::STREAM_BYTES + 1]));
-    let size = held_bytes(&owned, &reader.document.data, 0);
-    reader.document.cache.lock().unwrap().insert(3, Ok(Arc::new(owned)), size, Default::default());
+    let size = held_bytes(&owned, &reader.document.source, 0);
+    reader.document.cache.lock().unwrap().insert(3, Ok(Arc::new(owned)), size, Default::default(), &reader.document.source);
     assert_eq!(*reader.get(ObjRef::new(99, 0)), Object::Null);
     assert!(reader.document.cache.lock().unwrap().is_empty(), "owned data over budget is evicted");
 }
@@ -1756,14 +1756,14 @@ fn editor_cache_counts_deeply_nested_strings() {
     source.update_dict(source.root().unwrap(), |d| d.set(b"Extension".to_vec(), Object::Array(objects))).unwrap();
     let bytes = Arc::new(crate::cos::write_full(&source, &crate::cos::SaveOptions::default()).unwrap());
     let doc = Document::open(bytes).unwrap();
-    let held = held_bytes(&nested, &doc.data, 0);
+    let held = held_bytes(&nested, &doc.source, 0);
     assert!((1 << 20..(1 << 20) + 4096).contains(&held), "the string and a little tree: {held}");
     let root = doc.get(doc.root().unwrap());
     for reference in root.as_dict().unwrap().get(b"Extension").unwrap().as_array().unwrap() {
         let Object::Ref(reference) = reference else { panic!("indirect object") };
         drop(doc.get(*reference));
         let cache = doc.cache.lock().unwrap();
-        let owned = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.data, 0)));
+        let owned = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.source, 0)));
         let strings = cache.values().filter(|o| o.as_array().is_some()).count();
         assert!(strings << 20 <= Document::EDITOR_CACHE_BYTES + (1 << 20), "{strings} MiB strings cached, {owned} bytes counted");
     }
@@ -2580,15 +2580,15 @@ fn a_restored_revision_keeps_what_the_saved_file_held_in_object_streams() {
 /// to measure the cache again on every read (#5873).
 #[test]
 fn the_object_cache_keeps_its_total_as_objects_come_and_go() {
-    let data = Arc::new(Vec::new());
+    let data: Arc<dyn CosSource> = Arc::new(Arc::new(Vec::<u8>::new()));
     let one = Arc::new(Object::String(crate::cos::PdfString::literal(vec![b'x'; 100])));
     let two = Arc::new(Object::Array(vec![Object::Int(1); 10]));
     let (a, b) = (held_bytes(&one, &data, 0), held_bytes(&two, &data, 0));
     let mut cache = super::state::ObjectCache::default();
-    cache.insert(1, Ok(one.clone()), a, Default::default());
-    cache.insert(2, Ok(two), b, Default::default());
+    cache.insert(1, Ok(one.clone()), a, Default::default(), &data);
+    cache.insert(2, Ok(two), b, Default::default(), &data);
     assert_eq!(cache.owned(), a + b);
-    cache.insert(2, Ok(one), a, Default::default());
+    cache.insert(2, Ok(one), a, Default::default(), &data);
     assert_eq!(cache.owned(), a + a, "a replaced object no longer counts");
     cache.retain(|n| *n == 1);
     assert_eq!((cache.len(), cache.owned()), (1, a));
@@ -2611,7 +2611,7 @@ fn the_editor_cache_charges_a_dictionary_for_the_values_it_holds() {
     let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
     let doc = Document::open(Arc::new(build(&bodies, "/Root 1 0 R"))).unwrap();
     let one = doc.get(crate::cos::ObjRef::new(2, 0));
-    let held = held_bytes(&one, &doc.data, 0);
+    let held = held_bytes(&one, &doc.source, 0);
     assert!(held > 2000 * std::mem::size_of::<Object>(), "the parsed tree counts: {held} bytes");
     for i in 0..count {
         drop(doc.get(crate::cos::ObjRef::new(i as u32 + 2, 0)));
@@ -2619,7 +2619,7 @@ fn the_editor_cache_charges_a_dictionary_for_the_values_it_holds() {
     let cache = doc.cache.lock().unwrap();
     assert!(cache.owned() <= Document::EDITOR_CACHE_BYTES, "{} bytes held", cache.owned());
     assert!(cache.len() < count, "the byte budget evicted some, below the count cap: {} kept", cache.len());
-    let sum = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.data, 0)));
+    let sum = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.source, 0)));
     assert_eq!(cache.owned(), sum, "the kept total is the cache's own");
 }
 
@@ -2710,4 +2710,227 @@ fn find_agrees_with_a_plain_window_search() {
         let to = from + (next() % (hay.len() as u64 + 1 - from as u64)) as usize;
         assert_eq!(find(&hay, needle, from, to), naive(&hay, needle, from, to), "{hay:?} {needle:?} {from} {to}");
     }
+}
+
+#[derive(Debug)]
+struct CountingPagedSource {
+    bytes: Vec<u8>,
+    pages_touched: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    read_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingPagedSource {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes, pages_touched: std::sync::Mutex::new(std::collections::BTreeSet::new()), read_calls: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    fn unique_pages(&self) -> usize {
+        self.pages_touched.lock().unwrap().len()
+    }
+}
+
+impl crate::cos::CosSource for CountingPagedSource {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Ok(off) = usize::try_from(offset) else { return Ok(0) };
+        let Some(rest) = self.bytes.get(off..) else { return Ok(0) };
+        let n = rest.len().min(dst.len());
+        if n > 0 {
+            dst[..n].copy_from_slice(&rest[..n]);
+            let first_page = offset / (64 * 1024);
+            let last_page = offset.saturating_add((n - 1) as u64) / (64 * 1024);
+            let mut pages = self.pages_touched.lock().unwrap();
+            for p in first_page..=last_page {
+                pages.insert(p);
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn assert_docs_equivalent(a: &Document, b: &Document) {
+    assert_eq!(a.byte_len(), b.byte_len());
+    assert_eq!(a.version(), b.version());
+    assert_eq!(a.trailer(), b.trailer());
+    assert_eq!(a.revisions(), b.revisions());
+    assert_eq!(a.revision_ends(), b.revision_ends());
+    assert_eq!(a.reconstructed(), b.reconstructed());
+    assert_eq!(a.object_numbers(), b.object_numbers());
+    for num in a.object_numbers() {
+        assert_eq!(a.xref_entry(num), b.xref_entry(num), "xref entry for {num}");
+        assert_eq!(*a.try_get(num).unwrap(), *b.try_get(num).unwrap(), "object {num}");
+    }
+}
+
+#[test]
+fn paged_open_matches_in_memory_across_formats_encryption_and_repairs() {
+    // 1. Classic xref + incremental update + stream object.
+    let mut d1 = Document::open(Arc::new(build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+            "<< /Length 12 >>\nstream\nhello world!\nendstream",
+        ],
+        "/Root 1 0 R",
+    )))
+    .unwrap();
+    d1.update_dict(ObjRef::new(1, 0), |d| d.set(b"Lang".to_vec(), Object::String(crate::cos::PdfString::literal(b"vi".to_vec())))).unwrap();
+    let classic_inc = crate::cos::write_incremental(&d1, &crate::cos::SaveOptions { object_streams: false, ..Default::default() }).unwrap();
+
+    // 2. Compressed object stream + XRef stream.
+    let objstm_xref = crate::cos::write_full(&d1, &crate::cos::SaveOptions { object_streams: true, ..Default::default() }).unwrap();
+
+    // 3. Wrong /Length stream recovery + damaged xref reconstruction.
+    let damaged = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n3 0 obj\n<< /Length 999 >>\nstream\nRECOVER_ME\nendstream\nendobj\ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n9999999\n%%EOF\n".to_vec();
+
+    let hybrid = crate::cos::testkit::hybrid_update_without_prev(true);
+
+    for (label, bytes) in [("classic_inc", classic_inc), ("objstm_xref", objstm_xref), ("hybrid", hybrid), ("damaged", damaged)] {
+        let mem = Document::open(Arc::new(bytes.clone())).expect(label);
+        let paged = Document::open_source(Arc::new(CountingPagedSource::new(bytes)), None).expect(label);
+        assert!(paged.is_paged(), "{label}");
+        assert_docs_equivalent(&mem, &paged);
+    }
+
+    // 4. Encrypted RC4-128, AES-128, AES-256 (R6).
+    for (alg, legacy) in
+        [(crate::crypt::Algorithm::Rc4_128, true), (crate::crypt::Algorithm::Aes128, false), (crate::crypt::Algorithm::Aes256, false)]
+    {
+        let mut enc_doc = Document::open(Arc::new(build(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Title (Secret) >>",
+                "<< /Length 14 >>\nstream\nsecret payload\nendstream",
+            ],
+            "/Root 1 0 R",
+        )))
+        .unwrap();
+        let params = crate::crypt::NewEncryption {
+            algorithm: alg,
+            user_password: "u-pw",
+            owner_password: "o-pw",
+            permissions: -4,
+            encrypt_metadata: true,
+            seed: [7u8; 32],
+        };
+        if legacy {
+            enc_doc.set_encryption_legacy(&params).unwrap();
+        } else {
+            enc_doc.set_encryption(&params).unwrap();
+        }
+        let enc_bytes = crate::cos::write_full(&enc_doc, &crate::cos::SaveOptions::default()).unwrap();
+        let mem = Document::open_with_password(Arc::new(enc_bytes.clone()), Some("u-pw")).unwrap();
+        let paged = Document::open_source(Arc::new(CountingPagedSource::new(enc_bytes)), Some("u-pw")).unwrap();
+        assert_docs_equivalent(&mem, &paged);
+    }
+}
+
+#[test]
+fn opening_ten_thousand_object_paged_pdf_reads_under_64_pages() {
+    let mut bodies: Vec<String> = Vec::with_capacity(10_000);
+    bodies.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+    bodies.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into());
+    bodies.push("<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".into());
+    let big = "A".repeat(128 * 1024);
+    bodies.push(format!("<< /Length {} >>\nstream\n{big}\nendstream", big.len()));
+    for i in 5..=10_000 {
+        bodies.push(format!("{i}"));
+    }
+    let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let pdf = build(&refs, "/Root 1 0 R");
+    let source = Arc::new(CountingPagedSource::new(pdf));
+    let src_dyn: Arc<dyn crate::cos::CosSource> = source.clone();
+    let doc = Document::open_source(src_dyn, None).expect("open 10k paged");
+    let open_pages = source.unique_pages();
+    assert!(open_pages < 64, "opening 10k-object PDF touched {open_pages} pages (expected < 64)");
+    let obj4 = doc.try_get(4).expect("stream obj 4");
+    let Object::Stream(s) = &*obj4 else { panic!("expected stream") };
+    assert!(!s.raw.is_materialized(), "parsing stream header must not read 128 KiB stream payload");
+    assert_eq!(s.raw.len(), 128 * 1024);
+    assert!(!s.raw.is_materialized(), "len() must not materialize stream");
+    assert_eq!(s.raw.len(), big.len());
+    assert_eq!(&*s.raw, big.as_bytes());
+    assert!(s.raw.is_materialized(), "Deref materializes stream payload on demand");
+}
+
+#[test]
+fn object_cache_accounts_for_late_source_range_materialization_and_evicts() {
+    let payload = "B".repeat(64 * 1024);
+    let pdf = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+            &format!("<< /Length {} >>\nstream\n{payload}\nendstream", payload.len()),
+        ],
+        "/Root 1 0 R",
+    );
+    let doc = Document::open_source(Arc::new(CountingPagedSource::new(pdf)), None).expect("open");
+    let obj4 = doc.try_get(4).expect("stream 4");
+    let Object::Stream(s) = &*obj4 else { panic!("expected stream 4") };
+    assert!(!s.raw.is_materialized());
+    let before = doc.cache_bytes();
+    assert!(before < 8192, "unmaterialized SourceRange should count dict only, got {before}");
+    assert_eq!(s.raw.try_as_slice().expect("materialize").len(), 64 * 1024);
+    let after = doc.cache_bytes();
+    assert!(after >= 64 * 1024, "materialized SourceRange must count payload bytes, got {after}");
+    drop(obj4);
+    doc.trim_caches(1024);
+    assert!(doc.cache_bytes() <= 1024, "trim_caches must evict materialized SourceRange");
+}
+
+#[test]
+fn windowed_parser_guards_64mib_limit_and_boundary_tokens() {
+    #[derive(Debug)]
+    struct HugeUnterminated {
+        header: Vec<u8>,
+        total: u64,
+    }
+
+    impl crate::cos::CosSource for HugeUnterminated {
+        fn len(&self) -> u64 {
+            self.total
+        }
+
+        fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+            if offset >= self.total || dst.is_empty() {
+                return Ok(0);
+            }
+            let take = (self.total - offset).min(dst.len() as u64) as usize;
+            for (i, b) in dst[..take].iter_mut().enumerate() {
+                let pos = offset + i as u64;
+                *b = if (pos as usize) < self.header.len() { self.header[pos as usize] } else { b' ' };
+            }
+            Ok(take)
+        }
+    }
+
+    let huge: Arc<dyn crate::cos::CosSource> = Arc::new(HugeUnterminated { header: b"1 0 obj\n(unterminated".to_vec(), total: 70 * 1024 * 1024 });
+    let err = crate::cos::parser::parse_indirect_from_source(&huge, 0, &|_| None, None).expect_err("must enforce 64 MiB window limit");
+    assert!(matches!(err, CosError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+
+    // N G R straddling the 4 KiB initial read boundary: pad prefix so `99 0` is inside [0..4096]
+    // and `% comment\nR` crosses past 4096.
+    let prefix = "1 0 obj\n";
+    let pad = "% ".to_string() + &"x".repeat(4096 - prefix.len() - 12) + "\n";
+    let ref_obj = format!("{prefix}{pad}99 0 % boundary-comment\nR\nendobj\n");
+    let ref_src: Arc<dyn crate::cos::CosSource> = Arc::new(CountingPagedSource::new(ref_obj.into_bytes()));
+    let (id, parsed) = crate::cos::parser::parse_indirect_from_source(&ref_src, 0, &|_| None, None).expect("N G R across window");
+    assert_eq!(id, ObjRef::new(1, 0));
+    assert_eq!(parsed, Object::Ref(ObjRef::new(99, 0)));
+
+    // `stream` followed by 70 spaces + CRLF straddling 4 KiB initial window.
+    let hdr = "2 0 obj\n<< /Length 5 >>\n";
+    let comment_pad = format!("% {}\n", "y".repeat(4096 - hdr.len() - 32));
+    let stream_obj = format!("{hdr}{comment_pad}stream{} \r\nHELLO\nendstream\nendobj\n", " ".repeat(70));
+    let stm_src: Arc<dyn crate::cos::CosSource> = Arc::new(CountingPagedSource::new(stream_obj.into_bytes()));
+    let (_, parsed_stm) = crate::cos::parser::parse_indirect_from_source(&stm_src, 0, &|_| None, None).expect("stream across window");
+    let Object::Stream(s) = parsed_stm else { panic!("expected stream") };
+    assert_eq!(&*s.raw, b"HELLO");
 }

@@ -299,7 +299,14 @@ pub(crate) enum Pass {
 ///
 /// `o` is as `doc` holds it: what a stream's dictionary gives by reference is read from `doc`, so
 /// its references have to be the document's, not a save's renumbered ones.
-pub(crate) fn transform(doc: &Document, h: &SecurityHandler, o: &Object, num: u32, generation: u16, pass: Pass) -> Object {
+pub(crate) fn transform(
+    doc: &Document,
+    h: &SecurityHandler,
+    o: &Object,
+    num: u32,
+    generation: u16,
+    pass: Pass,
+) -> Result<Object, crate::cos::CosError> {
     let _scope = FollowScope::enter();
     let decrypt = pass == Pass::Decrypt;
     let strings = |s: &PdfString| {
@@ -312,8 +319,8 @@ pub(crate) fn transform(doc: &Document, h: &SecurityHandler, o: &Object, num: u3
     // is reads as it says directly.
     match o {
         Object::Stream(s) => stream(doc, s, &strings, h, num, generation, pass),
-        Object::Dict(d) if is_signature_dict(Some(doc), d) => signature_dict(d, &strings),
-        o => walk(o, &strings),
+        Object::Dict(d) if is_signature_dict(Some(doc), d) => Ok(signature_dict(d, &strings)),
+        o => Ok(walk(o, &strings)),
     }
 }
 
@@ -347,7 +354,7 @@ fn stream(
     num: u32,
     generation: u16,
     pass: Pass,
-) -> Object {
+) -> Result<Object, crate::cos::CosError> {
     let decrypt = pass == Pass::Decrypt;
     let walked = |d: &Dict| -> Dict { d.iter().map(|(k, v)| (k.clone(), walk(v, strings))).collect() };
     let ty = s.dict.get(b"Type").map(|t| followed(doc, t));
@@ -356,7 +363,7 @@ fn stream(
     // label: a stream a producer calls /XRef stays plaintext if writing believes it, and the
     // writer builds its own cross-reference streams outside this transform.
     if (decrypt && ty == Some(b"XRef")) || (ty == Some(b"Metadata") && !h.encrypts_metadata()) {
-        return Object::Stream(Stream { dict: walked(&s.dict), raw: s.raw.clone() });
+        return Ok(Object::Stream(Stream { dict: walked(&s.dict), raw: s.raw.clone() }));
     }
     let mut named = named_crypt_filter(doc, &s.dict);
     // Before the walk, which then encrypts what is in the dictionary this leaves.
@@ -371,6 +378,7 @@ fn stream(
         (None, Some(b"EmbeddedFile")) => StreamKind::EmbeddedFile,
         _ => StreamKind::Normal,
     };
-    let raw = if decrypt { h.decrypt_stream(num, generation, &s.raw, kind) } else { h.encrypt_stream(num, generation, &s.raw, kind) };
-    Object::Stream(Stream { dict, raw: raw.into() })
+    let raw_slice = s.raw.try_as_slice().map_err(|e| crate::cos::CosError::Io(e.to_string()))?;
+    let raw = if decrypt { h.decrypt_stream(num, generation, raw_slice, kind) } else { h.encrypt_stream(num, generation, raw_slice, kind) };
+    Ok(Object::Stream(Stream { dict, raw: raw.into() }))
 }

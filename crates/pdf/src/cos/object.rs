@@ -362,6 +362,7 @@ impl Stream {
     /// Like [`Stream::decoded`], for a stream whose decoded size has a tighter bound than
     /// [`MAX_DECODED`]: decoding past `max` bytes is an error.
     pub fn decoded_within(&self, max: usize) -> Result<Vec<u8>, CosError> {
+        let _ = self.raw.try_as_slice().map_err(|e| CosError::Io(e.to_string()))?;
         let decode =
             |chain: &[(Filter, Params)], data: &[u8], max| crate::filters::decode_tolerant(chain, data, max).map(|(v, _)| (v, 0)).map_err(|e| (e, 0));
         self.decode_chain(max, decode).map(|(v, _)| v).map_err(|(e, _)| CosError::Filter(e.to_string()))
@@ -407,16 +408,18 @@ impl Stream {
     /// document's images ([`crate::filters::decode_tolerant_within`]).
     pub(crate) fn decoded_spending(&self, max: usize, work: &mut u64) -> Result<Vec<u8>, CosError> {
         let filter = |e: crate::filters::FilterError| CosError::Filter(e.to_string());
+        let raw = self.raw.try_as_slice().map_err(|e| CosError::Io(e.to_string()))?;
         let chain = self.readable_filters().map_err(filter)?;
-        crate::filters::decode_tolerant_within(&chain, &self.raw, max.min(MAX_DECODED), work).map_err(filter)
+        crate::filters::decode_tolerant_within(&chain, raw, max.min(MAX_DECODED), work).map_err(filter)
     }
 
     /// [`Stream::decoded_spending`] for the samples of an image `rows` high (its `/Height`):
     /// [`crate::filters::decode_image_tolerant_within`].
     pub(crate) fn decoded_image_rows_spending(&self, max: usize, rows: u32, work: &mut u64) -> Result<Vec<u8>, CosError> {
         let filter = |e: crate::filters::FilterError| CosError::Filter(e.to_string());
+        let raw = self.raw.try_as_slice().map_err(|e| CosError::Io(e.to_string()))?;
         let chain = self.readable_filters().map_err(filter)?;
-        crate::filters::decode_image_tolerant_within(&chain, &self.raw, max.min(MAX_DECODED), rows, work).map_err(filter)
+        crate::filters::decode_image_tolerant_within(&chain, raw, max.min(MAX_DECODED), rows, work).map_err(filter)
     }
 
     /// The stream decoded through its filters by `decode`, or copied when it has none, within
@@ -427,6 +430,10 @@ impl Stream {
         decode: impl FnOnce(&[(Filter, Params)], &[u8], usize) -> Result<(Vec<u8>, usize), (crate::filters::FilterError, usize)>,
     ) -> Result<(Vec<u8>, usize), (crate::filters::FilterError, usize)> {
         let max = max.min(MAX_DECODED);
+        let raw = self
+            .raw
+            .try_as_slice()
+            .map_err(|e| (crate::filters::Failure::corrupt("stream", format!("stream I/O error: {e}"), Vec::new()).error, 0))?;
         let chain = self.readable_filters().map_err(|e| (e, 0))?;
         if chain.is_empty() {
             return self
@@ -437,7 +444,7 @@ impl Stream {
                 })
                 .map_err(|e| (e, 0));
         }
-        decode(&chain, &self.raw, max)
+        decode(&chain, raw, max)
     }
 
     /// Decoded data, bounded by [`MAX_DECODED`]; any corruption is an error.
@@ -448,6 +455,7 @@ impl Stream {
     /// Like [`Stream::decoded_strict`], bounded by `max` (and [`MAX_DECODED`]): for data that
     /// will be copied elsewhere, where a damaged stream must not pass for a shorter one.
     pub fn decoded_strict_within(&self, max: usize) -> Result<Vec<u8>, CosError> {
+        let _ = self.raw.try_as_slice().map_err(|e| CosError::Io(e.to_string()))?;
         let decode = |chain: &[(Filter, Params)], data: &[u8], max| crate::filters::decode(chain, data, max).map(|v| (v, 0)).map_err(|e| (e, 0));
         self.decode_chain(max, decode).map(|(v, _)| v).map_err(|(e, _)| CosError::Filter(e.to_string()))
     }
@@ -466,21 +474,29 @@ impl Stream {
         if chain.is_empty() {
             return self.raw_within(max);
         }
-        crate::filters::decode(&chain, &self.raw, max.min(MAX_DECODED)).map_err(|e| CosError::Filter(e.to_string()))
+        let raw = self.raw.try_as_slice().map_err(|e| CosError::Io(e.to_string()))?;
+        crate::filters::decode(&chain, raw, max.min(MAX_DECODED)).map_err(|e| CosError::Filter(e.to_string()))
     }
 
     fn raw_within(&self, max: usize) -> Result<Vec<u8>, CosError> {
-        self.raw_within_typed(max).map_err(|e| CosError::Filter(e.to_string()))
+        let max = max.min(MAX_DECODED);
+        let raw = self.raw.try_as_slice().map_err(|e| CosError::Io(e.to_string()))?;
+        if raw.len() > max {
+            return Err(CosError::Filter(crate::filters::FilterError::LimitExceeded(max).to_string()));
+        }
+        Ok(raw.to_vec())
     }
 
     fn raw_within_typed(&self, max: usize) -> Result<Vec<u8>, crate::filters::FilterError> {
         let max = max.min(MAX_DECODED);
         // An empty decoder chain still produces an owned output buffer: check its limit
         // before cloning, including streams whose /Crypt filter was applied on load.
-        if self.raw.len() > max {
+        let raw =
+            self.raw.try_as_slice().map_err(|e| crate::filters::Failure::corrupt("stream", format!("stream I/O error: {e}"), Vec::new()).error)?;
+        if raw.len() > max {
             return Err(crate::filters::FilterError::LimitExceeded(max));
         }
-        Ok(self.raw.to_vec())
+        Ok(raw.to_vec())
     }
 }
 

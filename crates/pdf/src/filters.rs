@@ -22,11 +22,12 @@ mod flate;
 
 use std::borrow::Cow;
 
+pub(crate) use craft_stream_codecs::Failure;
 pub use craft_stream_codecs::{
     CcittParams, CodecError as FilterError, MAX_CCITT_COLUMNS, MAX_G4_COLUMNS, MAX_JBIG2_COLUMNS, MAX_JBIG2_PIXELS, Params, SharedJbig2,
     decode_ccitt_within, decode_jbig2_within, encode_g4, encode_jbig2, encode_jbig2_generic, encode_jbig2_shared,
 };
-use craft_stream_codecs::{Failure, Step, pay};
+use craft_stream_codecs::{Step, pay};
 use craft_stream_codecs::{ascii85, asciihex, lzw, predictor, runlength};
 
 /// A PDF stream filter, identified by its `/Filter` name.

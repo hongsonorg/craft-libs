@@ -30,11 +30,14 @@ pub use crate::crypt::{
     Algorithm, Auth, Method as CryptMethod, NewEncryption, Permissions, SecurityHandler, effective_password, pdfdoc_byte, pdfdoc_char,
 };
 pub use budget::{DecodeBudget, ImageBudget, MAX_PAGE_DECODED, MAX_PAGE_FORMS, MAX_REDACTED_IMAGE_PIXELS};
-pub use bytes::Bytes;
+pub use bytes::{Bytes, CosSource, SubCosSource};
 pub use document::{DECODE_PARMS_KEYS, Document, ReadState, Revision, SourceIdentity, XrefEntry};
 pub use object::{Dict, MAX_DECODED, MAX_JBIG2_GLOBALS, Name, ObjRef, Object, PdfString, Stream, TextChars};
 pub use parser::{Lexer, is_whitespace, parse_indirect};
-pub use writer::{SaveOptions, civil_from_days, new_file_id, pdf_date, reachable_objects, serialize, write_full, write_incremental};
+pub use writer::{
+    SaveOptions, civil_from_days, new_file_id, new_file_id_from_source, pdf_date, reachable_objects, serialize, try_serialize_to,
+    try_write_incremental_to, write_full, write_full_to_file, write_full_to_file_with_progress, write_incremental,
+};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]
 pub enum CosError {
@@ -58,4 +61,8 @@ pub enum CosError {
     Poisoned,
     #[error("this document was opened read-only with a decode limit and cannot be saved")]
     ReadOnlyLimit,
+    #[error("I/O error: {0}")]
+    Io(String),
+    #[error("limit exceeded: {0}")]
+    LimitExceeded(String),
 }

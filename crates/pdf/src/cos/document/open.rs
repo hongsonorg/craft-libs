@@ -2,19 +2,27 @@ use super::reader::find;
 use super::state::{Credentials, Slot};
 use super::xref::XrefIndex;
 use super::{Arc, BTreeMap, CosError, Dict, Document, HashSet, ObjRef, Object};
+use crate::cos::bytes::{CosSource, empty_source, read_up_to};
 
 /// More objects than `/Encrypt` and `/ID` refer to in any file, so that one which refers to the page
 /// tree, say, doesn't have a whole document read to open it.
 const MAX_ENCRYPT_MEMBERS: usize = 64;
+
+static NEXT_SOURCE_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_source_uid() -> u64 {
+    NEXT_SOURCE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 impl Document {
     /// A new document with an empty page tree (for split / extract / combine). It has no
     /// original bytes, so saving always writes a full file.
     pub fn new_empty() -> Self {
         let mut doc = Document {
-            data: Arc::new(Vec::new()),
+            source: empty_source(),
             endstreams: Arc::default(),
             source_identity: Arc::new(()),
+            source_uid: next_source_uid(),
             entries: Arc::new(XrefIndex::empty()),
             trailer: Dict::new(),
             revisions: Arc::new(Vec::new()),
@@ -54,6 +62,27 @@ impl Document {
         doc
     }
 
+    /// Open a document backed by any random-access [`CosSource`] (`Arc<Vec<u8>>` or paged file).
+    /// Damaged cross-reference data is reconstructed; see `repair_log`.
+    pub fn open_source(source: Arc<dyn CosSource>, password: Option<&str>) -> Result<Self, CosError> {
+        Self::open_source_with_stream_limit(source, password, crate::cos::object::MAX_DECODED)
+    }
+
+    /// Open a [`CosSource`] document with a custom decompression limit for object/xref streams.
+    pub fn open_source_with_stream_limit(source: Arc<dyn CosSource>, password: Option<&str>, stream_limit: usize) -> Result<Self, CosError> {
+        Self::open_as(source, Credentials::Password(password), stream_limit)
+    }
+
+    /// Open an earlier revision (`SubCosSource` or full [`CosSource`]) using this document's
+    /// authenticated file key (never keeping passwords in memory).
+    pub fn open_source_with_same_credentials(&self, source: Arc<dyn CosSource>) -> Result<Self, CosError> {
+        let credentials = match &self.security {
+            Some(handler) => Credentials::Handler { handler, id0: self.first_id() },
+            None => Credentials::Password(None),
+        };
+        Self::open_as(source, credentials, self.stream_limit)
+    }
+
     /// Parse a document. Damaged cross-reference data is reconstructed; see `repair_log`.
     /// Encrypted documents open only if their user password is empty; see `open_with_password`.
     pub fn open(data: Arc<Vec<u8>>) -> Result<Self, CosError> {
@@ -71,7 +100,7 @@ impl Document {
     /// document is read-only: objects in a larger object stream read as missing, so the
     /// writers refuse to save it ([`CosError::ReadOnlyLimit`]).
     pub fn open_with_stream_limit(data: Arc<Vec<u8>>, password: Option<&str>, stream_limit: usize) -> Result<Self, CosError> {
-        Self::open_as(data, Credentials::Password(password), stream_limit)
+        Self::open_as(Arc::new(data), Credentials::Password(password), stream_limit)
     }
 
     /// Open `data`, an earlier revision of this file (the bytes a signature covers) or another
@@ -80,30 +109,35 @@ impl Document {
     /// password is needed or kept; unencrypted data opens as [`open`](Self::open) does. Data
     /// encrypted differently fails with `NeedsPassword`.
     pub fn open_with_same_credentials(&self, data: Arc<Vec<u8>>) -> Result<Self, CosError> {
-        let credentials = match &self.security {
-            Some(handler) => Credentials::Handler { handler, id0: self.first_id() },
-            None => Credentials::Password(None),
-        };
-        Self::open_as(data, credentials, self.stream_limit)
+        self.open_source_with_same_credentials(Arc::new(data))
     }
 
-    fn open_as(data: Arc<Vec<u8>>, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
+    fn open_as(source: Arc<dyn CosSource>, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
         // Viewers accept files whose header is missing or damaged as long as the body looks
-        // like PDF; so do we (a note goes to the repair log).
-        let header = find(&data, b"%PDF-", 0, 1024);
+        // like PDF; so do we (a note goes to the repair log). Only the first 4 KiB are read.
+        let head = match source.as_slice() {
+            Some(slice) => std::borrow::Cow::Borrowed(&slice[..slice.len().min(4096)]),
+            None => {
+                let bytes = read_up_to(source.as_ref(), 0, 4096, false).map_err(|e| CosError::Syntax { offset: 0, detail: e.to_string() })?;
+                std::borrow::Cow::Owned(bytes)
+            }
+        };
+        let header = find(&head, b"%PDF-", 0, head.len().min(1024));
         let headerless = header.is_none();
-        if headerless && find(&data, b" obj", 0, 4096).is_none() {
+        if headerless && find(&head, b" obj", 0, head.len().min(4096)).is_none() {
             return Err(CosError::NotPdf);
         }
         let header_offset = header.unwrap_or(0);
         let version = match header {
-            Some(h) => String::from_utf8_lossy(&data[(h + 5).min(data.len())..(h + 8).min(data.len())]).trim().to_string(),
+            Some(h) => String::from_utf8_lossy(&head[(h + 5).min(head.len())..(h + 8).min(head.len())]).trim().to_string(),
             None => "1.4".to_string(),
         };
+        drop(head);
         let mut doc = Document {
-            data,
+            source,
             endstreams: Arc::default(),
             source_identity: Arc::new(()),
+            source_uid: next_source_uid(),
             entries: Arc::new(XrefIndex::empty()),
             trailer: Dict::new(),
             revisions: Arc::new(Vec::new()),
@@ -205,13 +239,14 @@ impl Document {
         let Some(root) = self.root() else { return false };
         let Ok(catalog) = self.try_get_reference(root) else { return false };
         let Object::Dict(catalog) = &*catalog else { return false };
-        // The page tree first: the scan for an earlier `startxref` reads the whole file.
-        !catalog.get(b"Pages").is_some_and(|pages| matches!(&*self.resolve(pages), Object::Dict(_))) && earlier_sections(&self.data)
+        // The page tree first: the scan for an earlier `startxref` reads chunks of the file.
+        !catalog.get(b"Pages").is_some_and(|pages| matches!(&*self.resolve(pages), Object::Dict(_))) && earlier_sections(self.source.as_ref())
     }
 
     fn authenticate(&mut self, enc: &Object, credentials: &Credentials<'_>) -> Result<(), CosError> {
         // Authentication can change how the same input is decoded.
         self.source_identity = Arc::new(());
+        self.source_uid = next_source_uid();
         let (num, dict) = match enc {
             Object::Ref(r) => (Some(r.num), self.get(*r).as_dict().cloned()),
             Object::Dict(d) => (None, Some(d.clone())),
@@ -282,6 +317,7 @@ impl Document {
         })?;
         self.security = Some(Arc::new(handler));
         self.source_identity = Arc::new(());
+        self.source_uid = next_source_uid();
         self.cache = Arc::default();
         self.objstms = Arc::default();
         Ok(())
@@ -497,12 +533,12 @@ impl Document {
     }
 
     /// Decrypt a freshly parsed indirect object if the document is encrypted.
-    pub(super) fn decrypted(&self, id: ObjRef, o: Object) -> Object {
+    pub(super) fn decrypted(&self, id: ObjRef, o: Object) -> Result<Object, CosError> {
         match &self.security {
             Some(h) if Some(id.num) != self.encrypt_num && !self.encrypt_members.contains(&id.num) => {
                 crate::cos::security::transform(self, h, &o, id.num, id.generation, crate::cos::security::Pass::Decrypt)
             }
-            _ => o,
+            _ => Ok(o),
         }
     }
 }
@@ -510,8 +546,45 @@ impl Document {
 /// The repair-log line for a file rebuilt because its last update has no `/Prev`.
 const UNLINKED_UPDATE: &str = "the file's last update has no /Prev link to its earlier revisions, so their objects (the page tree among them) are unreachable through the cross-reference chain; rebuilding from object headers";
 
-/// Whether `data` has more than one `startxref`: an update was appended to it, or it is
-/// linearized (whose first-page section links to the main one).
-fn earlier_sections(data: &[u8]) -> bool {
-    find(data, b"startxref", 0, data.len()).and_then(|at| find(data, b"startxref", at.saturating_add(9), data.len())).is_some()
+/// Whether `source` has more than one `startxref`: an update was appended to it, or it is
+/// linearized (whose first-page section links to the main one). Uses chunked uncached reads on
+/// paged sources and stops on the second occurrence.
+fn earlier_sections(source: &dyn CosSource) -> bool {
+    if let Some(data) = source.as_slice() {
+        return find(data, b"startxref", 0, data.len()).and_then(|at| find(data, b"startxref", at.saturating_add(9), data.len())).is_some();
+    }
+    const CHUNK: usize = 256 * 1024;
+    const OVERLAP: usize = 16;
+    let total = source.len();
+    let mut pos = 0u64;
+    let mut count = 0usize;
+    let mut last_end = 0u64;
+    while pos < total {
+        let Ok(buf) = read_up_to(source, pos, CHUNK + OVERLAP, true) else { break };
+        if buf.is_empty() {
+            break;
+        }
+        let at_eof = pos.saturating_add(buf.len() as u64) >= total;
+        let scan_limit = if at_eof { buf.len() } else { buf.len().saturating_sub(OVERLAP) };
+        if scan_limit == 0 {
+            break;
+        }
+        let mut search_from = 0usize;
+        while let Some(rel) = find(&buf, b"startxref", search_from, scan_limit + 8) {
+            if rel >= scan_limit {
+                break;
+            }
+            let abs = pos.saturating_add(rel as u64);
+            if abs >= last_end {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
+                last_end = abs + 9;
+            }
+            search_from = rel + 9;
+        }
+        pos = pos.saturating_add(scan_limit as u64);
+    }
+    false
 }

@@ -11,12 +11,25 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use crate::cos::CosError;
+use crate::cos::bytes::{CosSource, read_stack_window};
 use crate::cos::document::{Document, ObjectReader, XrefEntry, held_bytes};
 use crate::cos::object::{Dict, ObjRef, Object, PdfString, Stream};
+
+/// Serialize one object into `out`, propagating stream-read and write I/O failures.
+pub fn try_serialize_to<W: Write>(o: &Object, out: &mut W) -> std::io::Result<()> {
+    match o {
+        Object::Stream(s) => write_stream_to(s, out),
+        other => {
+            let mut buf = Vec::new();
+            serialize(other, &mut buf);
+            out.write_all(&buf)
+        }
+    }
+}
 
 /// Serialize one object. Deterministic: same object → same bytes.
 pub fn serialize(o: &Object, out: &mut Vec<u8>) {
@@ -158,12 +171,18 @@ fn write_dict(d: &Dict, out: &mut Vec<u8>) {
 }
 
 fn write_stream(s: &Stream, out: &mut Vec<u8>) {
+    let _ = write_stream_to(s, out);
+}
+
+fn write_stream_to<W: Write>(s: &Stream, out: &mut W) -> std::io::Result<()> {
     let mut d = s.dict.clone();
     d.set(b"Length".to_vec(), Object::Int(s.raw.len() as i64));
-    write_dict(&d, out);
-    out.extend_from_slice(b"\nstream\n");
-    out.extend_from_slice(&s.raw);
-    out.extend_from_slice(b"\nendstream");
+    let mut head = Vec::with_capacity(256);
+    write_dict(&d, &mut head);
+    head.extend_from_slice(b"\nstream\n");
+    out.write_all(&head)?;
+    s.raw.write_to(out)?;
+    out.write_all(b"\nendstream")
 }
 
 /// A document opened without the password its embedded files need holds their data as stored and
@@ -184,23 +203,66 @@ fn keyless_check(doc: &Document) -> Result<(), CosError> {
     Ok(())
 }
 
+/// Maximum byte offset encodable in a classic 10-digit `xref` table (`9_999_999_999`).
+const MAX_CLASSIC_XREF_OFFSET: u64 = 9_999_999_999;
+
 /// The object as written: encrypted with its (output) number when the document is encrypted,
 /// except the `/Encrypt` dictionary itself (`source_num` is its number in the source document).
 /// `o` has the document's numbers in its references ([`crate::cos::security::transform`]).
-fn prepared<'a>(doc: &Document, source_num: u32, num: u32, generation: u16, o: &'a Object) -> Cow<'a, Object> {
+fn prepared<'a>(doc: &Document, source_num: u32, num: u32, generation: u16, o: &'a Object) -> Result<Cow<'a, Object>, CosError> {
     match doc.output_security() {
         (Some(h), encrypt_num) if Some(source_num) != encrypt_num && !doc.stored_as_is(source_num) => {
             let pass = if doc.encryption_changed() { crate::cos::security::Pass::EncryptReplacing } else { crate::cos::security::Pass::Encrypt };
-            Cow::Owned(crate::cos::security::transform(doc, h, o, num, generation, pass))
+            crate::cos::security::transform(doc, h, o, num, generation, pass).map(Cow::Owned)
         }
-        _ => Cow::Borrowed(o),
+        _ => Ok(Cow::Borrowed(o)),
     }
 }
 
-fn write_indirect(num: u32, generation: u16, o: &Object, out: &mut Vec<u8>) {
-    let _ = writeln!(out, "{num} {generation} obj");
-    serialize(o, out);
-    out.extend_from_slice(b"\nendobj\n");
+fn write_indirect_to<W: Write>(num: u32, generation: u16, o: &Object, out: &mut W) -> std::io::Result<()> {
+    writeln!(out, "{num} {generation} obj")?;
+    try_serialize_to(o, out)?;
+    out.write_all(b"\nendobj\n")
+}
+
+fn io_err(e: std::io::Error) -> CosError {
+    CosError::Io(e.to_string())
+}
+
+struct CountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    pos: u64,
+    last_reported: u64,
+    on_progress: &'a mut dyn FnMut(u64),
+}
+
+impl<'a, W: Write> CountingWriter<'a, W> {
+    fn new(inner: &'a mut W, on_progress: &'a mut dyn FnMut(u64)) -> Self {
+        Self { inner, pos: 0, last_reported: 0, on_progress }
+    }
+
+    fn report_final(&mut self) {
+        if self.pos != self.last_reported {
+            self.last_reported = self.pos;
+            (self.on_progress)(self.pos);
+        }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        if self.pos.saturating_sub(self.last_reported) >= 1024 * 1024 {
+            self.last_reported = self.pos;
+            (self.on_progress)(self.pos);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Options for saving.
@@ -261,36 +323,96 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
         return Err(CosError::ReadOnlyLimit);
     }
     keyless_check(doc)?;
-    // Reconstructed files have no chain to append to; added or removed encryption must
-    // rewrite every object; redaction must not leave the old revision behind. All need a full save.
     if doc.reconstructed() || doc.encryption_changed() || doc.full_save_required() {
         return write_full(doc, opts);
     }
+    let orig_len = doc.byte_len();
+    let orig_usize = usize::try_from(orig_len).map_err(|_| CosError::Io("document exceeds platform buffer size".into()))?;
+    let (newline, out) = build_incremental_tail(doc, opts, orig_len)?;
+    let total = orig_usize
+        .checked_add(usize::from(newline))
+        .and_then(|n| n.checked_add(out.len()))
+        .ok_or_else(|| CosError::Io("output size overflow".into()))?;
+    let mut file = Vec::with_capacity(total);
+    stream_source_to(doc.source().as_ref(), orig_len, &mut file)?;
+    if newline {
+        file.push(b'\n');
+    }
+    file.extend_from_slice(&out);
+    Ok(file)
+}
+
+/// Streaming equivalent of [`write_incremental`] writing directly to a seekable `out` without
+/// duplicating the base PDF into a contiguous buffer.
+pub fn try_write_incremental_to<S: Read + Write + Seek>(doc: &Document, opts: &SaveOptions, out: &mut S) -> Result<u64, CosError> {
+    if doc.stream_limited() {
+        return Err(CosError::ReadOnlyLimit);
+    }
+    keyless_check(doc)?;
+    if doc.reconstructed() || doc.encryption_changed() || doc.full_save_required() {
+        return write_full_to_rw(doc, opts, out, &mut |_| {});
+    }
+    out.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    let orig_len = doc.byte_len();
+    let (newline, tail) = build_incremental_tail(doc, opts, orig_len)?;
+    let mut buffered = BufWriter::with_capacity(64 * 1024, out);
+    stream_source_to(doc.source().as_ref(), orig_len, &mut buffered)?;
+    if newline {
+        buffered.write_all(b"\n").map_err(io_err)?;
+    }
+    buffered.write_all(&tail).map_err(io_err)?;
+    buffered.flush().map_err(io_err)?;
+    Ok(orig_len.saturating_add(u64::from(newline)).saturating_add(tail.len() as u64))
+}
+
+fn stream_source_to<W: Write + ?Sized>(source: &dyn CosSource, orig_len: u64, out: &mut W) -> Result<(), CosError> {
+    if let Some(original) = source.as_slice() {
+        let end = usize::try_from(orig_len).map_err(|_| CosError::Io("document exceeds platform buffer size".into()))?;
+        return out.write_all(&original[..end]).map_err(io_err);
+    }
+    if orig_len == 0 {
+        return Ok(());
+    }
+    let mut chunk = vec![0u8; usize::try_from(orig_len).unwrap_or(64 * 1024).min(64 * 1024)];
+    let mut pos = 0u64;
+    while pos < orig_len {
+        let take = (orig_len - pos).min(chunk.len() as u64) as usize;
+        let got = source.read_at_uncached(pos, &mut chunk[..take]).map_err(io_err)?;
+        if got == 0 {
+            return Err(CosError::Io("unexpected end of paged source during incremental write".into()));
+        }
+        out.write_all(&chunk[..got]).map_err(io_err)?;
+        pos += got as u64;
+    }
+    Ok(())
+}
+
+fn build_incremental_tail(doc: &Document, opts: &SaveOptions, orig_len: u64) -> Result<(bool, Vec<u8>), CosError> {
     let mut doc = doc.clone();
     stamp_mod_date(&mut doc, opts);
-    let original = doc.bytes().clone();
-    // The revision is written on its own and joined to the original at the end, so the result is
-    // allocated once at its exact size: growing a buffer that holds a large original past a
-    // guessed capacity would copy the whole file again and keep up to as much again unused.
-    let newline = !matches!(original.last(), Some(b'\n' | b'\r'));
-    // A file with bytes before its `%PDF-` header may count its offsets from the header. The new
-    // section then has to as well: readers take `/Prev` and `startxref` in one convention, and a
-    // mix sends them into reconstruction (#2364).
+    let newline = if orig_len > 0 {
+        let mut last = [0u8; 1];
+        if read_stack_window(doc.source().as_ref(), orig_len - 1, &mut last, false).map_err(io_err)? == 0 {
+            return Err(CosError::Io("unexpected end of source checking trailing newline".into()));
+        }
+        !matches!(last[0], b'\n' | b'\r')
+    } else {
+        true
+    };
     let shift = if doc.revisions().last().is_some_and(|r| r.header_relative) { doc.header_offset() } else { 0 };
-    let base = (original.len() + usize::from(newline)).saturating_sub(shift) as u64;
+    let base = (orig_len + u64::from(newline)).saturating_sub(shift as u64);
     let mut out = Vec::new();
-    let mut offsets: BTreeMap<u32, (u64, u16, bool)> = BTreeMap::new(); // num → (offset, gen, in use)
+    let mut offsets: BTreeMap<u32, (u64, u16, bool)> = BTreeMap::new();
     let unlinked = if opts.drop_unlinked { unlinked_additions(&doc) } else { HashSet::new() };
     for (num, generation, obj) in doc.overlay_entries() {
         match obj {
-            // Written as free, so `/Size` still covers every number this document handed out. The
-            // generation stays: the number was never in use, and an undo can bring it back as is.
             Some(_) if unlinked.contains(&num) => {
                 offsets.insert(num, (0, generation, false));
             }
             Some(o) => {
                 offsets.insert(num, (base + out.len() as u64, generation, true));
-                write_indirect(num, generation, &prepared(&doc, num, num, generation, &o), &mut out);
+                let prep = prepared(&doc, num, num, generation, &o)?;
+                write_indirect_to(num, generation, &prep, &mut out).map_err(io_err)?;
             }
             None => {
                 offsets.insert(num, (0, generation, false));
@@ -301,30 +423,36 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
     let as_stream = doc.revisions().last().is_some_and(|r| r.is_stream);
     let mut trailer = doc.trailer().clone();
     if doc.output_security().0.is_none() {
-        ensure_id(&mut trailer, opts, &original); // an encrypted file's ID is part of its key
+        ensure_id_from_source(&mut trailer, opts, doc.source().as_ref());
     }
     if let Some(p) = prev {
         trailer.set(b"Prev".to_vec(), Object::Int(p as i64));
     }
-    let size = doc.next_num().max(trailer.int(b"Size").map_or(0, |n| n.clamp(0, i64::from(u32::MAX)) as u32));
+    let max_obj = offsets.keys().next_back().copied().unwrap_or(0);
+    let next = doc.next_num();
+    let trailer_size = trailer.int(b"Size").map_or(0, |n| n.clamp(0, i64::from(u32::MAX)) as u32);
+    let size = next.max(trailer_size).max(max_obj.saturating_add(1));
+    if max_obj == u32::MAX || (as_stream && (max_obj >= u32::MAX - 1 || size == u32::MAX)) {
+        return Err(CosError::Syntax { offset: 0, detail: "object number exceeds PDF xref limit".into() });
+    }
     if as_stream {
         let rows = offsets.iter().map(|(n, (o, g, used))| (*n, if *used { Row::InFile(*o, *g) } else { Row::Free(*g) })).collect();
-        write_xref_stream(&mut out, base, &mut trailer, rows, size);
+        write_xref_stream(&mut out, base, &mut trailer, rows, size)?;
     } else {
         trailer.set(b"Size".to_vec(), Object::Int(size as i64));
         let xref_at = base + out.len() as u64;
-        write_xref_table(&mut out, &offsets, prev.is_none());
+        if xref_at > MAX_CLASSIC_XREF_OFFSET || offsets.values().any(|(o, _, u)| *u && *o > MAX_CLASSIC_XREF_OFFSET) {
+            return Err(CosError::Syntax {
+                offset: usize::try_from(xref_at).unwrap_or(usize::MAX),
+                detail: "classic xref offset exceeds 10-digit PDF limit".into(),
+            });
+        }
+        write_xref_table_to(&mut out, &offsets, prev.is_none()).map_err(io_err)?;
         out.extend_from_slice(b"trailer\n");
         write_dict(&trailer, &mut out);
-        let _ = write!(out, "\nstartxref\n{xref_at}\n%%EOF\n");
+        write!(out, "\nstartxref\n{xref_at}\n%%EOF\n").map_err(io_err)?;
     }
-    let mut file = Vec::with_capacity(original.len() + usize::from(newline) + out.len());
-    file.extend_from_slice(&original);
-    if newline {
-        file.push(b'\n');
-    }
-    file.extend_from_slice(&out);
-    Ok(file)
+    Ok((newline, out))
 }
 
 /// The objects [`write_full`] writes: everything reachable from the trailer's /Root, /Info and
@@ -344,7 +472,7 @@ fn full_save_order(reader: &mut ObjectReader, trailer_in: &Dict, retain: bool) -
     // The parsed object of each entry in `order`, kept for the write pass while the budget
     // allows it. Past the budget the write pass reads the object again.
     let mut kept: Vec<Option<Arc<Object>>> = Vec::new();
-    let mut kept_budget = KeptObjects::default();
+    let mut kept_budget = KeptObjects::for_doc(&reader.document);
     let mut queue: VecDeque<ObjRef> = VecDeque::new();
     let visit_refs = |o: &Object, queue: &mut VecDeque<ObjRef>| collect_refs(o, &mut |r| queue.push_back(r));
     for key in [&b"Root"[..], b"Info", b"Encrypt"] {
@@ -383,7 +511,7 @@ fn full_save_order(reader: &mut ObjectReader, trailer_in: &Dict, retain: bool) -
         map.insert(canonical, num);
         order.push((canonical, matches!(*o, Object::Stream(_))));
         visit_refs(&o, &mut queue);
-        kept.push((retain && kept_budget.admit(&o, reader.document.bytes())).then_some(o));
+        kept.push((retain && kept_budget.admit(&o, reader.document.source())).then_some(o));
     }
     Ok((map, order, kept))
 }
@@ -400,6 +528,45 @@ pub fn reachable_objects(doc: &Document) -> Result<HashSet<u32>, CosError> {
 
 /// Write only reachable objects, renumbered from 1, with a table or cross-reference stream.
 pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosError> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    write_full_to_rw(doc, opts, &mut cursor, &mut |_| {})?;
+    let mut out = cursor.into_inner();
+    // The size isn't known until the end, and the buffer grew by doubling. The result is often
+    // kept as a document's working bytes for as long as it's open: drop the unused capacity.
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+/// Stream a full rewrite directly to a seekable read-write `File`, reporting byte progress roughly
+/// every 1 MiB. For `doc.new_id_required()`, reads back `0..body_len` in 64 KiB chunks so the
+/// deterministic FNV-1a `/ID` matches `write_full` byte-for-byte with O(1) RAM.
+pub fn write_full_to_file_with_progress(
+    doc: &Document,
+    opts: &SaveOptions,
+    file: &mut std::fs::File,
+    mut on_progress: impl FnMut(u64),
+) -> Result<u64, CosError> {
+    let end = write_full_to_rw(doc, opts, file, &mut on_progress)?;
+    file.set_len(end).map_err(io_err)?;
+    Ok(end)
+}
+
+/// Stream a full rewrite directly to a seekable read-write `File` with bounded transient memory.
+pub fn write_full_to_file(doc: &Document, opts: &SaveOptions, file: &mut std::fs::File) -> Result<u64, CosError> {
+    write_full_to_file_with_progress(doc, opts, file, |_| {})
+}
+
+struct FullSavePlan {
+    trailer_in: Dict,
+    map: HashMap<ObjRef, u32>,
+    order: Vec<(ObjRef, bool)>,
+    kept: Vec<Option<Arc<Object>>>,
+    encryption_objects: HashSet<u32>,
+    root_outside: Option<u32>,
+    version: String,
+}
+
+fn validate_full_save(doc: &Document, opts: &SaveOptions) -> Result<ObjectReader, CosError> {
     if doc.stream_limited() {
         return Err(CosError::ReadOnlyLimit);
     }
@@ -415,17 +582,21 @@ pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosErro
     // own). Parsed objects and decoded object streams are temporary working data here.
     let mut reader = doc.object_reader();
     stamp_mod_date(&mut reader.document, opts);
+    Ok(reader)
+}
+
+fn prepare_full_plan(reader: &mut ObjectReader, opts: &SaveOptions, retain: bool) -> Result<FullSavePlan, CosError> {
     let trailer_in = reader.document.trailer().clone();
-    let (map, order, mut kept) = full_save_order(&mut reader, &trailer_in, true)?;
+    let (map, order, kept) = full_save_order(reader, &trailer_in, retain)?;
     let version = reader.document.version().chars().take(3).collect::<String>();
-    let version = if opts.object_streams && version.as_str() < "1.5" { "1.5".to_string() } else { version };
-    let mut out = Vec::new();
-    let _ = writeln!(out, "%PDF-{version}");
-    // A binary comment (raw high bytes) marks the file as binary for transfer tools.
-    out.extend_from_slice(&[b'%', 0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
+    let version = if (opts.object_streams || reader.document.byte_len() > MAX_CLASSIC_XREF_OFFSET) && version.as_str() < "1.5" {
+        "1.5".to_string()
+    } else {
+        version
+    };
     // The /Encrypt dictionary and everything it references (e.g. indirect /CF crypt-filter
     // dictionaries) are needed before anything can be decrypted: never inside object streams.
-    let mut encryption_objects: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut encryption_objects: HashSet<u32> = HashSet::new();
     let mut pending: Vec<ObjRef> = Vec::new();
     if let Some(encrypt) = trailer_in.get(b"Encrypt") {
         collect_refs(encrypt, &mut |r| pending.push(r));
@@ -443,31 +614,44 @@ pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosErro
     // Acrobat DC on macOS (#774).
     let root_outside =
         if reader.document.output_security().0.is_some() { trailer_in.reference(b"Root").and_then(|r| map.get(&r)).copied() } else { None };
+    Ok(FullSavePlan { trailer_in, map, order, kept, encryption_objects, root_outside, version })
+}
+
+fn stream_full_body<W: Write>(
+    reader: &mut ObjectReader,
+    plan: &mut FullSavePlan,
+    opts: &SaveOptions,
+    writer: &mut CountingWriter<'_, W>,
+) -> Result<(BTreeMap<u32, Row>, u32), CosError> {
+    writeln!(writer, "%PDF-{}", plan.version).map_err(io_err)?;
+    // A binary comment (raw high bytes) marks the file as binary for transfer tools.
+    writer.write_all(&[b'%', 0xE2, 0xE3, 0xCF, 0xD3, b'\n']).map_err(io_err)?;
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
     // Keep only references, not renamed copies of the entire object graph. Standalone
     // objects still precede object streams, preserving the established output order.
     let mut packed: Vec<(u32, ObjRef, Option<Arc<Object>>)> = Vec::new();
-    for (i, (r, is_stream)) in order.iter().enumerate() {
+    for (i, (r, is_stream)) in plan.order.iter().enumerate() {
         let num = output_number(i)?;
-        let in_stream = opts.object_streams && !is_stream && !encryption_objects.contains(&num) && root_outside != Some(num);
+        let in_stream = opts.object_streams && !is_stream && !plan.encryption_objects.contains(&num) && plan.root_outside != Some(num);
         if in_stream {
-            packed.push((num, *r, kept[i].take()));
+            packed.push((num, *r, plan.kept[i].take()));
         } else {
-            let o = written_object(&mut reader, *r, *is_stream, kept[i].take())?;
-            let o = renumber(&prepared(&reader.document, r.num, num, 0, &o), &map);
-            rows.insert(num, Row::InFile(out.len() as u64, 0));
-            write_indirect(num, 0, &o, &mut out);
+            let o = written_object(reader, *r, *is_stream, plan.kept[i].take())?;
+            let prep = prepared(&reader.document, r.num, num, 0, &o)?;
+            let o = renumber(&prep, &plan.map);
+            rows.insert(num, Row::InFile(writer.pos, 0));
+            write_indirect_to(num, 0, &o, writer).map_err(io_err)?;
         }
     }
     // Object streams take the numbers after the last object. Their contents are not encrypted
     // individually: the whole stream is (§7.5.7, §7.6.2).
-    let mut next = output_number(order.len())?;
+    let mut next = output_number(plan.order.len())?;
     let mut batch = ObjectStreamBatch::default();
     for (num, reference, parsed) in packed {
         let mut encoded = Vec::new();
-        serialize(&renumber(&*written_object(&mut reader, reference, false, parsed)?, &map), &mut encoded);
+        serialize(&renumber(&*written_object(reader, reference, false, parsed)?, &plan.map), &mut encoded);
         if batch.count > 0 && batch.body.len().saturating_add(encoded.len()).saturating_add(1) > OBJSTM_BYTES {
-            batch.flush(&reader.document, &mut next, &mut rows, &mut out)?;
+            batch.flush_to(&reader.document, &mut next, &mut rows, writer)?;
         }
         let _ = write!(batch.header, "{} {} ", num, batch.body.len());
         batch.body.extend_from_slice(&encoded);
@@ -476,45 +660,110 @@ pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosErro
         rows.insert(num, Row::InStream(next, batch.count as u32));
         batch.count += 1;
         if batch.count == OBJSTM_SIZE || batch.body.len() >= OBJSTM_BYTES {
-            batch.flush(&reader.document, &mut next, &mut rows, &mut out)?;
+            batch.flush_to(&reader.document, &mut next, &mut rows, writer)?;
         }
     }
-    batch.flush(&reader.document, &mut next, &mut rows, &mut out)?;
-    let mut trailer = full_save_trailer(&reader.document, &trailer_in, &map, opts, &out);
-    if opts.object_streams {
-        write_xref_stream(&mut out, 0, &mut trailer, rows, next);
+    batch.flush_to(&reader.document, &mut next, &mut rows, writer)?;
+    Ok((rows, next))
+}
+
+fn write_full_to_rw<S: Read + Write + Seek>(
+    doc: &Document,
+    opts: &SaveOptions,
+    sink: &mut S,
+    on_progress: &mut dyn FnMut(u64),
+) -> Result<u64, CosError> {
+    let mut reader = validate_full_save(doc, opts)?;
+    let mut plan = prepare_full_plan(&mut reader, opts, true)?;
+    sink.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    let (body_len, rows, next) = {
+        let mut buffered = BufWriter::with_capacity(64 * 1024, &mut *sink);
+        let mut writer = CountingWriter::new(&mut buffered, on_progress);
+        let (rows, next) = stream_full_body(&mut reader, &mut plan, opts, &mut writer)?;
+        let pos = writer.pos;
+        writer.report_final();
+        buffered.flush().map_err(io_err)?;
+        (pos, rows, next)
+    };
+    let id_bytes = if reader.document.new_id_required() { Some(hash_written_body_from_rw(sink, body_len, opts).map_err(io_err)?) } else { None };
+    let mut trailer = build_full_trailer(&reader.document, &plan, opts, id_bytes);
+    let mut buffered = BufWriter::with_capacity(64 * 1024, sink);
+    let mut writer = CountingWriter::new(&mut buffered, on_progress);
+    writer.pos = body_len;
+    let end = write_xref_section(&mut writer, opts, &mut trailer, rows, next)?;
+    writer.report_final();
+    buffered.flush().map_err(io_err)?;
+    Ok(end)
+}
+
+fn hash_written_body_from_rw<S: Read + Seek>(sink: &mut S, body_len: u64, opts: &SaveOptions) -> std::io::Result<Vec<u8>> {
+    sink.seek(SeekFrom::Start(0))?;
+    let mut hasher = FnvIdHasher::new(opts, body_len);
+    let mut buf = vec![0u8; (body_len.min(64 * 1024)) as usize];
+    let mut remaining = body_len;
+    while remaining > 0 {
+        let take = remaining.min(buf.len() as u64) as usize;
+        sink.read_exact(&mut buf[..take])?;
+        hasher.update(&buf[..take]);
+        remaining -= take as u64;
+    }
+    sink.seek(SeekFrom::Start(body_len))?;
+    Ok(hasher.finish())
+}
+
+fn write_xref_section<W: Write>(
+    writer: &mut CountingWriter<'_, W>,
+    opts: &SaveOptions,
+    trailer: &mut Dict,
+    rows: BTreeMap<u32, Row>,
+    next: u32,
+) -> Result<u64, CosError> {
+    let fits_classic =
+        writer.pos <= MAX_CLASSIC_XREF_OFFSET && rows.values().all(|r| !matches!(r, Row::InFile(o, _) if *o > MAX_CLASSIC_XREF_OFFSET));
+    if opts.object_streams || !fits_classic {
+        write_xref_stream_to(writer, trailer, rows, next)?;
     } else {
         trailer.set(b"Size".to_vec(), Object::Int(next as i64));
         let offsets: BTreeMap<u32, (u64, u16, bool)> =
             rows.iter().filter_map(|(n, r)| if let Row::InFile(o, g) = r { Some((*n, (*o, *g, true))) } else { None }).collect();
-        let xref_at = out.len();
-        write_xref_table(&mut out, &offsets, true);
-        out.extend_from_slice(b"trailer\n");
-        write_dict(&trailer, &mut out);
-        let _ = write!(out, "\nstartxref\n{xref_at}\n%%EOF\n");
+        let xref_at = writer.pos;
+        write_xref_table_to(writer, &offsets, true).map_err(io_err)?;
+        writer.write_all(b"trailer\n").map_err(io_err)?;
+        let mut dict_buf = Vec::new();
+        write_dict(trailer, &mut dict_buf);
+        writer.write_all(&dict_buf).map_err(io_err)?;
+        write!(writer, "\nstartxref\n{xref_at}\n%%EOF\n").map_err(io_err)?;
     }
-    // The size isn't known until the end, and the buffer grew by doubling. The result is often
-    // kept as a document's working bytes for as long as it's open: drop the unused capacity.
-    out.shrink_to_fit();
-    Ok(out)
+    Ok(writer.pos)
 }
 
 /// What `write_full` keeps of the objects it parsed while numbering them, measured with
 /// [`held_bytes`] (the parsed tree and any data that is not a view into the file). Beyond the
 /// budget objects are read again when written, which bounds the memory of a save of a huge
 /// document.
-#[derive(Default)]
 struct KeptObjects {
     bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for KeptObjects {
+    fn default() -> Self {
+        Self { bytes: 0, max_bytes: Self::BYTES }
+    }
 }
 
 impl KeptObjects {
     const BYTES: usize = 64 * 1024 * 1024;
+    const PAGED_BYTES: usize = 16 * 1024 * 1024;
+
+    fn for_doc(doc: &Document) -> Self {
+        Self { bytes: 0, max_bytes: if doc.is_paged() { Self::PAGED_BYTES } else { Self::BYTES } }
+    }
 
     /// Whether `object` still fits the budget; if so it is counted against it.
-    fn admit(&mut self, object: &Object, data: &Arc<Vec<u8>>) -> bool {
-        let bytes = self.bytes.saturating_add(held_bytes(object, data, 0));
-        if bytes > Self::BYTES {
+    fn admit(&mut self, object: &Object, source: &Arc<dyn CosSource>) -> bool {
+        let bytes = self.bytes.saturating_add(held_bytes(object, source, 0));
+        if bytes > self.max_bytes {
             return false;
         }
         self.bytes = bytes;
@@ -532,29 +781,29 @@ fn written_object(reader: &mut ObjectReader, r: ObjRef, is_stream: bool, kept: O
 }
 
 /// Assemble the full rewrite's trailer and apply its identifier policy.
-fn full_save_trailer(doc: &Document, trailer_in: &Dict, map: &HashMap<ObjRef, u32>, opts: &SaveOptions, out: &[u8]) -> Dict {
+fn build_full_trailer(doc: &Document, plan: &FullSavePlan, opts: &SaveOptions, id_bytes: Option<Vec<u8>>) -> Dict {
     let mut trailer = Dict::new();
     for key in [&b"Root"[..], b"Info", b"Encrypt"] {
-        if let Some(r) = trailer_in.reference(key).and_then(|r| map.get(&r)) {
+        if let Some(r) = plan.trailer_in.reference(key).and_then(|r| plan.map.get(&r)) {
             trailer.set(key.to_vec(), Object::Ref(ObjRef::new(*r, 0)));
         }
     }
-    if let Some(encrypt @ Object::Dict(_)) = trailer_in.get(b"Encrypt") {
-        trailer.set(b"Encrypt".to_vec(), renumber(encrypt, map));
+    if let Some(encrypt @ Object::Dict(_)) = plan.trailer_in.get(b"Encrypt") {
+        trailer.set(b"Encrypt".to_vec(), renumber(encrypt, &plan.map));
     }
-    if let Some(id) = trailer_in.get(b"ID") {
+    if let Some(id) = plan.trailer_in.get(b"ID") {
         trailer.set(b"ID".to_vec(), direct_id(doc, id));
     }
-    for (key, value) in trailer_in.iter() {
+    for (key, value) in plan.trailer_in.iter() {
         if !trailer_key_rewritten(key) {
-            trailer.set(key.clone(), renumber(value, map));
+            trailer.set(key.clone(), renumber(value, &plan.map));
         }
     }
     if doc.output_security().0.is_none() {
-        ensure_id(&mut trailer, opts, doc.bytes());
+        ensure_id_from_source(&mut trailer, opts, doc.source().as_ref());
     }
-    if doc.new_id_required() {
-        regenerate_id(&mut trailer, opts, out, doc.output_security().0.is_some());
+    if let Some(bytes) = id_bytes {
+        regenerate_id_from_bytes(&mut trailer, bytes, doc.output_security().0.is_some());
     }
     trailer
 }
@@ -578,7 +827,13 @@ struct ObjectStreamBatch {
 }
 
 impl ObjectStreamBatch {
-    fn flush(&mut self, doc: &Document, next: &mut u32, rows: &mut BTreeMap<u32, Row>, out: &mut Vec<u8>) -> Result<(), CosError> {
+    fn flush_to<W: Write>(
+        &mut self,
+        doc: &Document,
+        next: &mut u32,
+        rows: &mut BTreeMap<u32, Row>,
+        out: &mut CountingWriter<'_, W>,
+    ) -> Result<(), CosError> {
         if self.count == 0 {
             return Ok(());
         }
@@ -594,8 +849,9 @@ impl ObjectStreamBatch {
         d.set(b"N".to_vec(), Object::Int(count as i64));
         d.set(b"First".to_vec(), Object::Int(first as i64));
         let stm = Object::Stream(Stream::flate(d, &header));
-        rows.insert(*next, Row::InFile(out.len() as u64, 0));
-        write_indirect(*next, 0, &prepared(doc, u32::MAX, *next, 0, &stm), out);
+        rows.insert(*next, Row::InFile(out.pos, 0));
+        let prep = prepared(doc, u32::MAX, *next, 0, &stm)?;
+        write_indirect_to(*next, 0, &prep, out).map_err(io_err)?;
         *next = following;
         Ok(())
     }
@@ -682,8 +938,8 @@ fn renumber(o: &Object, map: &HashMap<ObjRef, u32>) -> Object {
 }
 
 /// Classic xref table with one subsection per run of consecutive numbers (§7.5.4).
-fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (u64, u16, bool)>, include_zero: bool) {
-    out.extend_from_slice(b"xref\n");
+fn write_xref_table_to<W: Write>(out: &mut W, offsets: &BTreeMap<u32, (u64, u16, bool)>, include_zero: bool) -> std::io::Result<()> {
+    out.write_all(b"xref\n")?;
     let mut all: Vec<(u32, (u64, u16, bool))> = offsets.iter().map(|(k, v)| (*k, *v)).collect();
     if include_zero {
         all.insert(0, (0, (0, 65535, false)));
@@ -694,8 +950,7 @@ fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (u64, u16, bool)>
     // so the free list and every in-use entry stay as they were, while a trailer-only change
     // (a missing `/ID`, or a caller edit of the trailer) is still written.
     if all.is_empty() {
-        let _ = writeln!(out, "0 0");
-        return;
+        return writeln!(out, "0 0");
     }
     let mut i = 0;
     while i < all.len() {
@@ -704,19 +959,43 @@ fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (u64, u16, bool)>
         while j + 1 < all.len() && all[j + 1].0 == all[j].0 + 1 {
             j += 1;
         }
-        let _ = writeln!(out, "{} {}", start, j - i + 1);
+        writeln!(out, "{} {}", start, j - i + 1)?;
         for (_, (off, generation, used)) in &all[i..=j] {
-            let _ = writeln!(out, "{:010} {:05} {} ", off, generation, if *used { 'n' } else { 'f' });
+            if *off > MAX_CLASSIC_XREF_OFFSET {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "classic xref offset exceeds 10-digit PDF limit"));
+            }
+            writeln!(out, "{:010} {:05} {} ", off, generation, if *used { 'n' } else { 'f' })?;
         }
         i = j + 1;
     }
+    Ok(())
 }
 
 /// A cross-reference stream section (§7.5.8) that takes object number `num`, ending the file.
 /// `out` holds the file from byte offset `base` on. Rows are Flate-compressed with the PNG Up
 /// predictor, and field widths fit the largest value.
-fn write_xref_stream(out: &mut Vec<u8>, base: u64, trailer: &mut Dict, mut rows: BTreeMap<u32, Row>, num: u32) {
-    let xref_at = base + out.len() as u64;
+fn write_xref_stream(out: &mut Vec<u8>, base: u64, trailer: &mut Dict, rows: BTreeMap<u32, Row>, num: u32) -> Result<(), CosError> {
+    let start_pos = base + out.len() as u64;
+    let mut noop = |_: u64| {};
+    let mut writer = CountingWriter::new(out, &mut noop);
+    writer.pos = start_pos;
+    write_xref_stream_to(&mut writer, trailer, rows, num)?;
+    writer.flush().map_err(io_err)
+}
+
+fn write_xref_stream_to<W: Write>(
+    out: &mut CountingWriter<'_, W>,
+    trailer: &mut Dict,
+    mut rows: BTreeMap<u32, Row>,
+    num: u32,
+) -> Result<(), CosError> {
+    if num == u32::MAX {
+        return Err(CosError::Syntax {
+            offset: usize::try_from(out.pos).unwrap_or(usize::MAX),
+            detail: "xref stream object number exceeds u32::MAX - 1".into(),
+        });
+    }
+    let xref_at = out.pos;
     rows.insert(num, Row::InFile(xref_at, 0));
     if trailer.get(b"Prev").is_none() {
         rows.entry(0).or_insert(Row::Free(65535));
@@ -768,9 +1047,10 @@ fn write_xref_stream(out: &mut Vec<u8>, base: u64, trailer: &mut Dict, mut rows:
     parms.set(b"Predictor".to_vec(), Object::Int(12));
     parms.set(b"Columns".to_vec(), Object::Int(cols as i64));
     stream.dict.set(b"DecodeParms".to_vec(), Object::Dict(parms));
-    write_indirect(num, 0, &Object::Stream(stream), out);
-    let _ = write!(out, "startxref\n{xref_at}\n%%EOF\n");
+    write_indirect_to(num, 0, &Object::Stream(stream), out).map_err(io_err)?;
+    write!(out, "startxref\n{xref_at}\n%%EOF\n").map_err(io_err)?;
     trailer.set(b"Size".to_vec(), Object::Int(num as i64 + 1));
+    Ok(())
 }
 
 fn stamp_mod_date(doc: &mut Document, opts: &SaveOptions) {
@@ -791,12 +1071,20 @@ fn stamp_mod_date(doc: &mut Document, opts: &SaveOptions) {
 
 /// Keep any existing two-element `/ID` array as it is, even a malformed one such as `[<> <>]` or `[1 2]` (an ordinary
 /// save preserves what it doesn't understand; Save as PDF/A replaces or completes it), or create one with
-/// [`new_file_id`] when there is none or it isn't a two-element array.
-fn ensure_id(trailer: &mut Dict, opts: &SaveOptions, content: &[u8]) {
+/// [`new_file_id_from_source`] when there is none or it isn't a two-element array.
+fn ensure_id_from_source(trailer: &mut Dict, opts: &SaveOptions, source: &dyn CosSource) {
     if matches!(trailer.get(b"ID"), Some(Object::Array(a)) if a.len() == 2) {
         return;
     }
-    trailer.set(b"ID".to_vec(), new_file_id(content, opts.id_seed));
+    trailer.set(b"ID".to_vec(), new_file_id_from_source(source, opts.id_seed));
+}
+
+fn finish_file_id(h: u64) -> Object {
+    let mut id = Vec::with_capacity(16);
+    id.extend_from_slice(&h.to_be_bytes());
+    id.extend_from_slice(&h.rotate_left(29).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+    let s = Object::String(PdfString { bytes: id, hex: true });
+    Object::Array(vec![s.clone(), s])
 }
 
 /// A new file identifier for a file whose bytes are `content` (ISO 32000-1 14.4): an array of
@@ -808,11 +1096,84 @@ pub fn new_file_id(content: &[u8], seed: u64) -> Object {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    let mut id = Vec::with_capacity(16);
-    id.extend_from_slice(&h.to_be_bytes());
-    id.extend_from_slice(&h.rotate_left(29).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
-    let s = Object::String(PdfString { bytes: id, hex: true });
-    Object::Array(vec![s.clone(), s])
+    finish_file_id(h)
+}
+
+fn read_chunk_uncached(source: &dyn CosSource, mut offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        let n = source.read_at_uncached(offset, &mut dst[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        offset = offset.saturating_add(n as u64);
+    }
+    Ok(filled)
+}
+
+/// Sampling equivalent of [`new_file_id`] over an arbitrary [`CosSource`] (`O(1)` heap memory).
+pub fn new_file_id_from_source(source: &dyn CosSource, seed: u64) -> Object {
+    if let Some(slice) = source.as_slice() {
+        return new_file_id(slice, seed);
+    }
+    let len = source.len();
+    if len == 0 {
+        return new_file_id(&[], seed);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
+    let step = (len / 4096).max(1);
+    if step < 4096 {
+        let mut buf = [0u8; 64 * 1024];
+        let mut offset = 0u64;
+        let mut sample = 0u64;
+        while offset < len {
+            let want = (len - offset).min(buf.len() as u64) as usize;
+            let Ok(n) = read_chunk_uncached(source, offset, &mut buf[..want]) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let chunk_end = offset + n as u64;
+            while sample < chunk_end {
+                let b = buf[(sample - offset) as usize];
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                let Some(next) = sample.checked_add(step) else {
+                    sample = len;
+                    break;
+                };
+                sample = next;
+            }
+            offset = chunk_end;
+        }
+    } else {
+        let mut sample = 0u64;
+        let mut byte = [0u8; 1];
+        while sample < len {
+            if read_stack_window(source, sample, &mut byte, true).unwrap_or(0) == 1 {
+                h ^= u64::from(byte[0]);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            } else {
+                break;
+            }
+            let Some(next) = sample.checked_add(step) else {
+                break;
+            };
+            sample = next;
+        }
+    }
+    let tail_take = len.min(64) as usize;
+    let tail_start = len - tail_take as u64;
+    let mut tail = [0u8; 64];
+    if let Ok(n) = read_chunk_uncached(source, tail_start, &mut tail[..tail_take]) {
+        for &b in tail[..n].iter().rev() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    finish_file_id(h)
 }
 
 /// Give a rewritten file a new identifier (§14.4), so that a redacted or sanitized copy does not
@@ -820,8 +1181,8 @@ pub fn new_file_id(content: &[u8], seed: u64) -> Object {
 /// and gets a new second one. When there is no such string (no `/ID`, one entry, or a first entry
 /// that is not a string) the reader takes the empty string as the key input (`Document::first_id`),
 /// so the empty string is written first and the key stays valid.
-fn regenerate_id(trailer: &mut Dict, opts: &SaveOptions, written: &[u8], encrypted: bool) {
-    let fresh = Object::String(PdfString { bytes: new_id_bytes(opts, written), hex: true });
+fn regenerate_id_from_bytes(trailer: &mut Dict, id_bytes: Vec<u8>, encrypted: bool) {
+    let fresh = Object::String(PdfString { bytes: id_bytes, hex: true });
     let pair = if encrypted {
         let first = match trailer.get(b"ID") {
             Some(Object::Array(a)) => match a.first() {
@@ -837,6 +1198,33 @@ fn regenerate_id(trailer: &mut Dict, opts: &SaveOptions, written: &[u8], encrypt
     trailer.set(b"ID".to_vec(), Object::Array(pair));
 }
 
+struct FnvIdHasher {
+    halves: [u64; 2],
+}
+
+impl FnvIdHasher {
+    fn new(opts: &SaveOptions, body_len: u64) -> Self {
+        let salt = id_salt(opts);
+        let halves = [0u8, 1].map(|lane| {
+            let mut h = fnv1a(FNV_OFFSET, &salt.to_be_bytes());
+            h = fnv1a(h, &[lane]);
+            h = fnv1a(h, &opts.id_seed.to_be_bytes());
+            fnv1a(h, &body_len.to_be_bytes())
+        });
+        Self { halves }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for h in &mut self.halves {
+            *h = fnv1a(*h, bytes);
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.halves.iter().flat_map(|h| h.to_be_bytes()).collect()
+    }
+}
+
 /// FNV-1a over 64 bits, with its published offset basis and prime. The identifier is built from it
 /// rather than from `std`'s `DefaultHasher`, whose algorithm the standard library does not specify.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -846,27 +1234,13 @@ fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(state, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
 }
 
-/// Sixteen bytes for a file identifier, one 8-byte half per lane. The bytes are a pure function of
-/// `SaveOptions::id_entropy`, `id_seed` and the written file: the hash is FNV-1a (above) and every
-/// integer is written as a fixed-width big-endian value, so the same input gives the same identifier
-/// on every platform and toolchain. Without entropy only the salt changes (see `id_salt`). FNV is
-/// not collision-resistant against chosen content; the identifier only has to be unique, not secret.
-/// Every written byte is hashed, once, in a single traversal of the output.
+#[cfg(test)]
 fn new_id_bytes(opts: &SaveOptions, written: &[u8]) -> Vec<u8> {
-    let salt = id_salt(opts);
-    let length = u64::try_from(written.len()).unwrap_or(u64::MAX);
-    let mut halves = [0u8, 1].map(|lane| {
-        let mut h = fnv1a(FNV_OFFSET, &salt.to_be_bytes());
-        h = fnv1a(h, &[lane]);
-        h = fnv1a(h, &opts.id_seed.to_be_bytes());
-        fnv1a(h, &length.to_be_bytes())
-    });
+    let mut hasher = FnvIdHasher::new(opts, u64::try_from(written.len()).unwrap_or(u64::MAX));
     for chunk in written.chunks(4096) {
-        for h in &mut halves {
-            *h = fnv1a(*h, chunk);
-        }
+        hasher.update(chunk);
     }
-    halves.iter().flat_map(|h| h.to_be_bytes()).collect()
+    hasher.finish()
 }
 
 /// The salt of an identifier. With caller entropy it is a fixed hash of that entropy (deterministic,
@@ -1050,13 +1424,13 @@ mod tests {
 
     #[test]
     fn kept_objects_stop_at_their_byte_budget() {
-        let data = Arc::new(Vec::new());
+        let data: Arc<dyn crate::cos::CosSource> = Arc::new(Arc::new(Vec::new()));
         let string = Object::String(PdfString::literal(vec![b'x'; 1000]));
         let array = Object::Array(vec![Object::Int(1), Object::Null]);
         let mut kept = KeptObjects::default();
         assert!(kept.admit(&string, &data) && kept.admit(&array, &data));
         assert_eq!(kept.bytes, held_bytes(&string, &data, 0) + held_bytes(&array, &data, 0));
-        let mut full = KeptObjects { bytes: KeptObjects::BYTES - held_bytes(&string, &data, 0) + 1 };
+        let mut full = KeptObjects { bytes: KeptObjects::BYTES - held_bytes(&string, &data, 0) + 1, max_bytes: KeptObjects::BYTES };
         let before = full.bytes;
         assert!(!full.admit(&string, &data), "one byte over the budget");
         assert_eq!(full.bytes, before, "a refused object is not counted");
@@ -1069,7 +1443,7 @@ mod tests {
 
     #[test]
     fn kept_objects_count_names_and_dictionary_keys() {
-        let data = Arc::new(Vec::new());
+        let data: Arc<dyn crate::cos::CosSource> = Arc::new(Arc::new(Vec::new()));
         let name = Object::Name(vec![b'n'; KeptObjects::BYTES + 1]);
         let mut kept = KeptObjects::default();
         assert!(!kept.admit(&name, &data), "a name over the byte budget is not kept");
@@ -1101,7 +1475,7 @@ mod tests {
                     }
                     let rows = BTreeMap::from([(1, Row::InFile(offset, 32768)), (2, Row::Free(65535)), (4, Row::InStream(65536, index))]);
                     let mut bytes = Vec::new();
-                    write_xref_stream(&mut bytes, 0, &mut trailer, rows, 5);
+                    write_xref_stream(&mut bytes, 0, &mut trailer, rows, 5).unwrap();
                     let (_, object) = crate::cos::parser::parse_indirect(&bytes, 0, &|_| None).unwrap();
                     let Object::Stream(stream) = object else { panic!("xref stream") };
                     let widths: Vec<_> = stream.dict.get(b"W").unwrap().as_array().unwrap().iter().map(|o| o.as_int().unwrap() as usize).collect();
@@ -1210,5 +1584,314 @@ mod tests {
                 prop_assert_eq!(roundtrip(&Object::Name(bytes.clone())), Object::Name(bytes));
             }
         }
+    }
+
+    #[derive(Debug)]
+    struct PagedMemorySource(Vec<u8>);
+
+    impl CosSource for PagedMemorySource {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(off) = usize::try_from(offset) else { return Ok(0) };
+            let Some(rest) = self.0.get(off..) else { return Ok(0) };
+            let n = rest.len().min(dst.len());
+            dst[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn new_file_id_from_source_matches_in_memory_at_all_boundaries() {
+        for size in [0usize, 1, 63, 64, 65, 4095, 4096, 4097, 8191, 8192, 8193, 100_000, 1_000_000] {
+            let bytes: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+            let paged = PagedMemorySource(bytes.clone());
+            for seed in [0u64, SaveOptions::default().id_seed] {
+                assert_eq!(new_file_id_from_source(&paged, seed), new_file_id(&bytes, seed), "mismatch at size={size}, seed={seed}");
+            }
+        }
+    }
+
+    fn build_sample_save_fixture() -> Vec<u8> {
+        let mut doc = Document::new_empty();
+        let stream_obj = doc.add(Object::Stream(Stream { dict: Dict::new(), raw: b"BT /F1 12 Tf (Hello paged COS) Tj ET".to_vec().into() }));
+        let page = doc.add(Object::Dict({
+            let mut d = Dict::new();
+            d.set(b"Type".to_vec(), Object::name("Page"));
+            d.set(b"MediaBox".to_vec(), Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(200), Object::Int(200)]));
+            d.set(b"Contents".to_vec(), Object::Ref(stream_obj));
+            d
+        }));
+        let pages = doc.add(Object::Dict({
+            let mut d = Dict::new();
+            d.set(b"Type".to_vec(), Object::name("Pages"));
+            d.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(page)]));
+            d.set(b"Count".to_vec(), Object::Int(1));
+            d
+        }));
+        let _ = doc.update_dict(page, |d| d.set(b"Parent".to_vec(), Object::Ref(pages)));
+        let root = doc.root().unwrap();
+        let _ = doc.update_dict(root, |d| d.set(b"Pages".to_vec(), Object::Ref(pages)));
+        write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap()
+    }
+
+    fn assert_streamed_outputs_match_write_full(doc: &Document, opts: &SaveOptions, label: &str) {
+        let expected = write_full(doc, opts).expect("write_full");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let cursor_len = write_full_to_rw(doc, opts, &mut cursor, &mut |_| {}).expect("write_full_to_rw cursor");
+        assert_eq!(cursor_len, expected.len() as u64, "cursor len mismatch ({label})");
+        assert_eq!(cursor.into_inner(), expected, "write_full_to_rw cursor mismatch ({label})");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("craft_pdf_writer_eq_{}_{}.pdf", std::process::id(), n));
+            struct Guard(std::path::PathBuf);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let _guard = Guard(path.clone());
+            let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("create temp rw");
+            let file_len = write_full_to_file(doc, opts, &mut file).expect("write_full_to_file");
+            assert_eq!(file_len, expected.len() as u64, "file_len mismatch ({label})");
+            drop(file);
+            let disk = std::fs::read(&path).expect("read temp");
+            assert_eq!(disk, expected, "write_full_to_file mismatch ({label})");
+        }
+    }
+
+    #[test]
+    fn write_full_to_file_and_to_match_write_full_byte_for_byte() {
+        let base_bytes = build_sample_save_fixture();
+        // Plain doc (both object_streams = true and false, missing /ID, and new_id_required).
+        for object_streams in [true, false] {
+            let mut opts = SaveOptions { object_streams, id_entropy: Some([0x7A; 16]), ..SaveOptions::default() };
+            for paged in [false, true] {
+                let mut doc = if paged {
+                    Document::open_source(Arc::new(PagedMemorySource(base_bytes.clone())), None).unwrap()
+                } else {
+                    Document::open(Arc::new(base_bytes.clone())).unwrap()
+                };
+                doc.trailer_mut().remove(b"ID");
+                assert_streamed_outputs_match_write_full(&doc, &opts, &format!("plain missing id objstm={object_streams} paged={paged}"));
+                doc.require_full_save_with_new_id();
+                assert_streamed_outputs_match_write_full(&doc, &opts, &format!("new id objstm={object_streams} paged={paged}"));
+                opts.mod_date = Some("D:20261211040506Z".to_string());
+                assert_streamed_outputs_match_write_full(&doc, &opts, &format!("mod_date objstm={object_streams} paged={paged}"));
+            }
+        }
+        // Encrypted docs across RC4-128, AES-128, AES-256.
+        for (alg, legacy) in
+            [(crate::crypt::Algorithm::Rc4_128, true), (crate::crypt::Algorithm::Aes128, false), (crate::crypt::Algorithm::Aes256, false)]
+        {
+            let mut doc = Document::open(Arc::new(base_bytes.clone())).unwrap();
+            let params = crate::crypt::NewEncryption {
+                algorithm: alg,
+                user_password: "user",
+                owner_password: "owner",
+                permissions: -1,
+                encrypt_metadata: true,
+                seed: [0x33; 32],
+            };
+            if legacy {
+                doc.set_encryption_legacy(&params).unwrap();
+            } else {
+                doc.set_encryption(&params).unwrap();
+            }
+            let enc_bytes = write_full(&doc, &SaveOptions { object_streams: true, ..SaveOptions::default() }).unwrap();
+            let opts = SaveOptions { object_streams: true, id_entropy: Some([0x5B; 16]), ..SaveOptions::default() };
+            for paged in [false, true] {
+                let mut reopened = if paged {
+                    Document::open_source(Arc::new(PagedMemorySource(enc_bytes.clone())), Some("owner")).unwrap()
+                } else {
+                    Document::open_with_password(Arc::new(enc_bytes.clone()), Some("owner")).unwrap()
+                };
+                let root = reopened.root().unwrap();
+                let added = reopened.add(Object::String(PdfString::text("edited")));
+                reopened.update_dict(root, |d| d.set(b"Tag".to_vec(), Object::Ref(added))).unwrap();
+                reopened.require_full_save_with_new_id();
+                assert_streamed_outputs_match_write_full(&reopened, &opts, &format!("{alg:?} paged={paged}"));
+            }
+        }
+    }
+
+    #[test]
+    fn write_full_to_file_streams_100mib_source_without_materializing_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const BIG_STREAM_LEN: usize = 100 * 1024 * 1024;
+
+        #[derive(Debug)]
+        struct BigProceduralPdf {
+            prefix: Vec<u8>,
+            stream_start: u64,
+            stream_end: u64,
+            suffix: Vec<u8>,
+            max_read: AtomicUsize,
+        }
+
+        impl BigProceduralPdf {
+            fn build() -> Self {
+                let mut prefix = b"%PDF-1.7\n".to_vec();
+                let off1 = prefix.len();
+                prefix.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+                let off2 = prefix.len();
+                prefix.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+                let off3 = prefix.len();
+                prefix.extend_from_slice(
+                    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>\nendobj\n",
+                );
+                let off4 = prefix.len();
+                prefix.extend_from_slice(format!("4 0 obj\n<< /Length {BIG_STREAM_LEN} >>\nstream\n").as_bytes());
+                let stream_start = prefix.len() as u64;
+                let stream_end = stream_start + BIG_STREAM_LEN as u64;
+                let mut suffix = b"\nendstream\nendobj\n".to_vec();
+                let xref_off = stream_end + suffix.len() as u64;
+                suffix.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+                for off in [off1, off2, off3, off4] {
+                    suffix.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+                }
+                suffix.extend_from_slice(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes());
+                Self { prefix, stream_start, stream_end, suffix, max_read: AtomicUsize::new(0) }
+            }
+        }
+
+        impl CosSource for BigProceduralPdf {
+            fn len(&self) -> u64 {
+                self.stream_end + self.suffix.len() as u64
+            }
+
+            fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+                self.max_read.fetch_max(dst.len(), Ordering::Relaxed);
+                let total = self.len();
+                if offset >= total || dst.is_empty() {
+                    return Ok(0);
+                }
+                let take = (total - offset).min(dst.len() as u64) as usize;
+                for (i, byte) in dst[..take].iter_mut().enumerate() {
+                    let pos = offset + i as u64;
+                    *byte = if pos < self.stream_start {
+                        self.prefix[pos as usize]
+                    } else if pos < self.stream_end {
+                        b'A' + ((pos - self.stream_start) % 26) as u8
+                    } else {
+                        self.suffix[(pos - self.stream_end) as usize]
+                    };
+                }
+                Ok(take)
+            }
+        }
+
+        let src = Arc::new(BigProceduralPdf::build());
+        let doc = Document::open_source(src.clone(), None).expect("open 100 MiB procedural paged PDF");
+        let stream_obj = doc.get(ObjRef::new(4, 0));
+        let Object::Stream(s) = &*stream_obj else { panic!("expected stream 4") };
+        assert!(!s.raw.is_materialized(), "opening/getting 100 MiB stream must stay unmaterialized");
+        assert_eq!(s.raw.len(), BIG_STREAM_LEN);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static BIG_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            for object_streams in [false, true] {
+                let n = BIG_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("craft_pdf_100mib_{}_{}.pdf", std::process::id(), n));
+                struct Guard(std::path::PathBuf);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
+                }
+                let _guard = Guard(path.clone());
+                let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("create temp rw");
+                let mut progress_calls = 0usize;
+                let file_len = write_full_to_file_with_progress(&doc, &SaveOptions { object_streams, ..SaveOptions::default() }, &mut file, |_| {
+                    progress_calls += 1
+                })
+                .expect("write_full_to_file_with_progress");
+                assert_eq!(file_len, file.metadata().expect("temp metadata").len());
+                assert!(file_len > BIG_STREAM_LEN as u64);
+                assert!(progress_calls >= 50, "progress callback must fire across 100 MiB write");
+                assert!(!s.raw.is_materialized(), "write_full_to_file must never materialize 100 MiB OnceLock");
+                assert!(src.max_read.load(Ordering::Relaxed) <= 64 * 1024, "every read chunk must stay <= 64 KiB");
+            }
+        }
+    }
+
+    #[test]
+    fn failing_cos_source_propagates_io_without_poisoning_oncelock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct FlakySource {
+            bytes: Vec<u8>,
+            fail: AtomicBool,
+            fail_from: u64,
+        }
+
+        impl CosSource for FlakySource {
+            fn len(&self) -> u64 {
+                self.bytes.len() as u64
+            }
+
+            fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+                if self.fail.load(Ordering::Relaxed) && offset >= self.fail_from {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "injected I/O failure"));
+                }
+                let Ok(off) = usize::try_from(offset) else { return Ok(0) };
+                let Some(rest) = self.bytes.get(off..) else { return Ok(0) };
+                let n = rest.len().min(dst.len());
+                dst[..n].copy_from_slice(&rest[..n]);
+                Ok(n)
+            }
+        }
+
+        let pdf = build_sample_save_fixture();
+        let stream_pos = pdf.windows(6).position(|w| w == b"stream").expect("stream keyword") as u64 + 7;
+        let src = Arc::new(FlakySource { bytes: pdf, fail: AtomicBool::new(false), fail_from: stream_pos });
+        let mut doc = Document::open_source(src.clone(), None).expect("open");
+        let stream_obj = doc.get(ObjRef::new(4, 0));
+        let Object::Stream(s) = &*stream_obj else { panic!("expected stream 4") };
+        let expected_len = s.raw.len();
+        assert!(!s.raw.is_materialized());
+
+        src.fail.store(true, Ordering::Relaxed);
+        assert!(s.raw.try_as_slice().is_err(), "transient I/O error must propagate");
+        assert!(!s.raw.is_materialized(), "OnceLock must stay unpoisoned after I/O failure");
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let err = try_write_incremental_to(&doc, &SaveOptions::default(), &mut cursor).expect_err("incremental write must fail on I/O error");
+        assert!(matches!(err, CosError::Io(_)));
+
+        let root = doc.root().unwrap();
+        doc.update_dict(root, |d| d.set(b"Tag".to_vec(), Object::Int(1))).unwrap();
+        let mut full_cursor = std::io::Cursor::new(Vec::new());
+        let err = write_full_to_rw(&doc, &SaveOptions::default(), &mut full_cursor, &mut |_| {})
+            .expect_err("full rewrite must fail on stream read error instead of writing 0 bytes with non-zero /Length");
+        assert!(matches!(err, CosError::Io(_)));
+
+        src.fail.store(false, Ordering::Relaxed);
+        assert_eq!(s.raw.try_as_slice().expect("retry succeeds").len(), expected_len);
+        assert!(s.raw.is_materialized());
+    }
+
+    #[test]
+    fn classic_xref_offset_and_u32_max_guards() {
+        let mut offsets = BTreeMap::new();
+        offsets.insert(1, (MAX_CLASSIC_XREF_OFFSET + 1, 0, true));
+        let mut out = Vec::new();
+        assert!(write_xref_table_to(&mut out, &offsets, true).is_err(), "must reject > 10-digit classic xref offset");
+
+        let doc = Document::open(Arc::new(build_sample_save_fixture())).unwrap();
+        let mut noop = |_: u64| {};
+        let mut writer = CountingWriter::new(&mut out, &mut noop);
+        let mut trailer = doc.trailer().clone();
+        let err =
+            write_xref_stream_to(&mut writer, &mut trailer, BTreeMap::new(), u32::MAX).expect_err("must reject u32::MAX xref stream object number");
+        assert!(matches!(err, CosError::Syntax { .. }));
     }
 }

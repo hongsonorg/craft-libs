@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::cos::bytes::{CosSource, read_stack_window, read_up_to};
 use crate::cos::object::{Dict, ObjRef, Object, PdfString, Stream};
 use crate::cos::{Bytes, CosError};
 
@@ -27,21 +28,34 @@ fn is_regular(b: u8) -> bool {
     !is_whitespace(b) && !is_delimiter(b)
 }
 
+pub(crate) const MAX_OBJECT_WINDOW: usize = 64 * 1024 * 1024;
+const INITIAL_OBJECT_WINDOW: usize = 4 * 1024;
+
 /// A cursor over PDF bytes.
 pub struct Lexer<'a> {
     pub data: &'a [u8],
     pub pos: usize,
     /// Objects built by the current top-level [`Lexer::object`] call.
     nodes: usize,
+    /// `true` once scanning or peeking touched the end of `data`.
+    hit_end: bool,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(data: &'a [u8], pos: usize) -> Self {
-        Self { data, pos: pos.min(data.len()), nodes: 0 }
+        Self { data, pos: pos.min(data.len()), nodes: 0, hit_end: false }
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.data.get(self.pos).copied()
+    pub(crate) fn hit_end(&self) -> bool {
+        self.hit_end
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        let b = self.data.get(self.pos).copied();
+        if b.is_none() {
+            self.hit_end = true;
+        }
+        b
     }
 
     /// Skip whitespace and comments.
@@ -75,6 +89,9 @@ impl<'a> Lexer<'a> {
     pub fn eat_keyword(&mut self, kw: &[u8]) -> bool {
         self.skip_ws();
         let end = self.pos + kw.len();
+        if end >= self.data.len() {
+            self.hit_end = true;
+        }
         if self.data.get(self.pos..end) == Some(kw) && self.data.get(end).is_none_or(|b| !is_regular(*b)) {
             self.pos = end;
             true
@@ -115,6 +132,11 @@ impl<'a> Lexer<'a> {
             b'(' => {
                 self.pos += 1;
                 Ok(Object::String(PdfString { bytes: self.literal_string()?, hex: false }))
+            }
+            b'<' if self.pos + 1 >= self.data.len() => {
+                self.hit_end = true;
+                self.pos += 1;
+                Ok(Object::String(PdfString { bytes: self.hex_string()?, hex: true }))
             }
             b'<' if self.data.get(self.pos + 1) == Some(&b'<') => {
                 self.pos += 2;
@@ -174,12 +196,15 @@ impl<'a> Lexer<'a> {
                 break;
             }
             self.pos += 1;
-            if b == b'#'
-                && let (Some(h), Some(l)) = (self.data.get(self.pos).and_then(|c| hexval(*c)), self.data.get(self.pos + 1).and_then(|c| hexval(*c)))
-            {
-                out.push(h << 4 | l);
-                self.pos += 2;
-                continue;
+            if b == b'#' {
+                if self.pos + 1 >= self.data.len() {
+                    self.hit_end = true;
+                }
+                if let (Some(h), Some(l)) = (self.data.get(self.pos).and_then(|c| hexval(*c)), self.data.get(self.pos + 1).and_then(|c| hexval(*c))) {
+                    out.push(h << 4 | l);
+                    self.pos += 2;
+                    continue;
+                }
             }
             out.push(b);
         }
@@ -277,9 +302,22 @@ impl<'a> Lexer<'a> {
             self.skip_ws();
             match self.peek() {
                 None => return Err(self.err("unterminated dictionary")),
-                Some(b'>') if self.data.get(self.pos + 1) == Some(&b'>') => {
-                    self.pos += 2;
-                    return Ok(d);
+                Some(b'>') => {
+                    if self.pos + 1 >= self.data.len() {
+                        self.hit_end = true;
+                    }
+                    if self.data.get(self.pos + 1) == Some(&b'>') {
+                        self.pos += 2;
+                        return Ok(d);
+                    }
+                    let before = self.pos;
+                    let _ = self.object_depth(depth + 1);
+                    if self.over_budget() {
+                        return Err(self.err("object too large"));
+                    }
+                    if self.pos == before {
+                        self.pos += 1;
+                    }
                 }
                 Some(b'/') => {
                     self.pos += 1;
@@ -287,9 +325,14 @@ impl<'a> Lexer<'a> {
                     self.skip_ws();
                     // A key directly followed by `>>` has no value: treat as null. (A following
                     // `/` is a name *value*, so it cannot signal a missing value.)
-                    if self.peek() == Some(b'>') && self.data.get(self.pos + 1) == Some(&b'>') {
-                        d.set(key, Object::Null);
-                        continue;
+                    if self.peek() == Some(b'>') {
+                        if self.pos + 1 >= self.data.len() {
+                            self.hit_end = true;
+                        }
+                        if self.data.get(self.pos + 1) == Some(&b'>') {
+                            d.set(key, Object::Null);
+                            continue;
+                        }
                     }
                     let value = self.object_depth(depth + 1)?;
                     d.set(key, value);
@@ -417,27 +460,84 @@ pub fn parse_indirect(data: &[u8], offset: usize, resolve_length: &dyn Fn(ObjRef
     parse_indirect_in(data, None, offset, resolve_length, None)
 }
 
-/// [`parse_indirect`] for a document's own bytes: stream data points into `data` instead of
-/// being copied out of it.
-/// `endstreams` is the document's [`EndstreamIndex`] for `data`.
-pub(crate) fn parse_indirect_shared(
-    data: &Arc<Vec<u8>>,
+/// Parse an indirect object at `offset` from a [`CosSource`]: fast zero-copy slice when `source`
+/// is contiguous in memory, or adaptive windowed header parsing + lazy [`Bytes`] stream range
+/// without reading the stream payload on paged sources.
+pub(crate) fn parse_indirect_from_source(
+    source: &Arc<dyn CosSource>,
+    offset: u64,
+    resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
+    endstreams: Option<&EndstreamIndex>,
+) -> Result<(ObjRef, Object), CosError> {
+    if let Some(slice) = source.as_slice() {
+        let off = usize::try_from(offset).map_err(|_| CosError::Syntax { offset: usize::MAX, detail: "offset out of range".into() })?;
+        return parse_indirect_in_source_slice(slice, source, off, resolve_length, endstreams);
+    }
+    parse_indirect_windowed(source, offset, resolve_length, endstreams)
+}
+
+fn parse_indirect_in_source_slice(
+    data: &[u8],
+    source: &Arc<dyn CosSource>,
     offset: usize,
     resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
-    endstreams: &EndstreamIndex,
+    endstreams: Option<&EndstreamIndex>,
 ) -> Result<(ObjRef, Object), CosError> {
-    parse_indirect_in(data, Some(data), offset, resolve_length, Some(endstreams))
+    if let Some(buf) = source.as_arc_vec() {
+        return parse_indirect_in(buf, Some(buf), offset, resolve_length, endstreams);
+    }
+    let (id, mut obj, range) = parse_indirect_parts(data, offset, resolve_length, endstreams)?;
+    if let (Object::Stream(s), Some((start, len))) = (&mut obj, range) {
+        s.raw = Bytes::from_source_range(source, start as u64, len)
+            .ok_or_else(|| CosError::Syntax { offset: start, detail: "stream data past the end of the file".into() })?;
+        s.dict.set(b"Length".to_vec(), Object::Int(s.raw.len() as i64));
+    }
+    Ok((id, obj))
 }
 
 /// Where `endstream` occurs in a document's bytes, found once, the first time a stream's
 /// /Length is wrong or missing. Searching the rest of the file for each such stream instead
 /// makes many of them ending at one late `endstream` quadratic to read.
-pub(crate) type EndstreamIndex = std::sync::OnceLock<Vec<usize>>;
+pub(crate) type EndstreamIndex = std::sync::OnceLock<Vec<u64>>;
 
-fn endstream_offsets(data: &[u8]) -> Vec<usize> {
+const ENDSTREAM_SCAN_CHUNK: usize = 256 * 1024;
+const ENDSTREAM_SCAN_OVERLAP: usize = 16;
+
+fn endstream_offsets(data: &[u8]) -> Vec<u64> {
     #[cfg(test)]
     ENDSTREAM_SCAN.with(|c| c.set(c.get() + data.len()));
-    data.windows(9).enumerate().filter(|(i, w)| *w == b"endstream" && endstream_at(data, *i)).map(|(i, _)| i).collect()
+    data.windows(9).enumerate().filter(|(i, w)| *w == b"endstream" && endstream_at(data, *i)).map(|(i, _)| i as u64).collect()
+}
+
+fn endstream_offsets_source(source: &dyn CosSource) -> Vec<u64> {
+    if let Some(slice) = source.as_slice() {
+        return endstream_offsets(slice);
+    }
+    let total = source.len();
+    let mut hits = Vec::new();
+    let mut window_pos = 0u64;
+    while window_pos < total {
+        let Ok(buf) = read_up_to(source, window_pos, ENDSTREAM_SCAN_CHUNK + ENDSTREAM_SCAN_OVERLAP, true) else {
+            break;
+        };
+        if buf.is_empty() {
+            break;
+        }
+        #[cfg(test)]
+        ENDSTREAM_SCAN.with(|c| c.set(c.get() + buf.len()));
+        let at_eof = window_pos.saturating_add(buf.len() as u64) >= total;
+        let scan_limit = if at_eof { buf.len() } else { buf.len().saturating_sub(ENDSTREAM_SCAN_OVERLAP) };
+        if scan_limit == 0 {
+            break;
+        }
+        for i in 0..scan_limit {
+            if buf.get(i..i + 9) == Some(b"endstream") && endstream_at(&buf, i) {
+                hits.push(window_pos.saturating_add(i as u64));
+            }
+        }
+        window_pos = window_pos.saturating_add(scan_limit as u64);
+    }
+    hits
 }
 
 fn parse_indirect_in(
@@ -447,6 +547,27 @@ fn parse_indirect_in(
     resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
     endstreams: Option<&EndstreamIndex>,
 ) -> Result<(ObjRef, Object), CosError> {
+    let (id, mut obj, range) = parse_indirect_parts(data, offset, resolve_length, endstreams)?;
+    if let (Object::Stream(s), Some((start, len))) = (&mut obj, range) {
+        let byte_range = start..start + len;
+        s.raw = match shared {
+            Some(buf) => Bytes::view(buf, byte_range),
+            None => data.get(byte_range).map(|r| Bytes::from(r.to_vec())),
+        }
+        .ok_or_else(|| CosError::Syntax { offset: start, detail: "stream data past the end of the file".into() })?;
+        s.dict.set(b"Length".to_vec(), Object::Int(s.raw.len() as i64));
+    }
+    Ok((id, obj))
+}
+
+type ParsedIndirectParts = (ObjRef, Object, Option<(usize, usize)>);
+
+fn parse_indirect_parts(
+    data: &[u8],
+    offset: usize,
+    resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
+    endstreams: Option<&EndstreamIndex>,
+) -> Result<ParsedIndirectParts, CosError> {
     let mut lx = Lexer::new(data, offset);
     lx.skip_ws();
     let num_tok = lx.token();
@@ -463,68 +584,280 @@ fn parse_indirect_in(
     let obj = match lx.object() {
         Ok(o) => o,
         // "N G obj endobj" (empty) is treated as null.
-        Err(_) if lx.eat_keyword(b"endobj") => return Ok((id, Object::Null)),
+        Err(_) if lx.eat_keyword(b"endobj") => return Ok((id, Object::Null, None)),
         Err(e) => return Err(e),
     };
     lx.skip_ws();
     if let Object::Dict(dict) = &obj
         && lx.eat_keyword(b"stream")
     {
-        // The keyword is followed by CRLF or LF (a lone CR is tolerated). Microsoft Reporting
-        // Services writes a space first (`stream \r\n`); spaces and tabs count only when a line
-        // break follows, so they are never taken from the data.
-        let mut eol = lx.pos;
-        while matches!(data.get(eol), Some(b' ' | b'\t')) {
-            eol += 1;
-        }
-        if matches!(data.get(eol), Some(b'\r' | b'\n')) {
-            lx.pos = eol;
-        }
-        match (data.get(lx.pos), data.get(lx.pos + 1)) {
-            (Some(b'\r'), Some(b'\n')) => lx.pos += 2,
-            (Some(b'\n'), _) | (Some(b'\r'), _) => lx.pos += 1,
-            _ => {}
-        }
+        advance_stream_eol(data, &mut lx);
         let start = lx.pos;
         let declared = match dict.get(b"Length") {
             Some(Object::Int(n)) => Some(*n),
             Some(Object::Ref(r)) => resolve_length(*r),
             _ => None,
         };
-        // A /Length that fits in the file (not negative, and no wrap on a 32-bit target).
         let fits = declared.and_then(|l| usize::try_from(l).ok()).filter(|l| start.checked_add(*l).is_some_and(|end| end <= data.len()));
-        // What follows the /Length bytes, white space aside.
         let after = |len: usize| {
             let mut after = Lexer::new(data, start.saturating_add(len));
             after.skip_ws();
             data.get(after.pos..).unwrap_or_default()
         };
         let len = match fits {
-            // The /Length ends at `endstream`, or where it would be: misspelt (`endstrea`), or
-            // left out before `endobj` or the end of the file. The stream is the bytes its /Length
-            // gives, "how many bytes of the PDF file are used for the stream's data" (ISO 32000-2
-            // §7.3.8.2), as other readers take it. A producer that wrote `endstrea` after every
-            // stream lost every font and every page's content, and searching on would run into a
-            // later object's `endstream`.
             Some(l) if at_stream_end(after(l)) => l,
-            // Wrong or missing /Length: search for "endstream" (§7.3.8.1 recovery). With none
-            // left in the file, a /Length that fits is still the stream's extent.
             _ => match find_endstream(data, start, endstreams) {
                 Some(end) => end - start,
                 None => fits.ok_or_else(|| CosError::Syntax { offset: start, detail: "stream without endstream".into() })?,
             },
         };
-        let range = start..start + len;
-        let raw = match shared {
-            Some(buf) => Bytes::view(buf, range),
-            None => data.get(range).map(|r| Bytes::from(r.to_vec())),
-        }
-        .ok_or_else(|| CosError::Syntax { offset: start, detail: "stream data past the end of the file".into() })?;
-        let mut dict = dict.clone();
-        dict.set(b"Length".to_vec(), Object::Int(raw.len() as i64));
-        return Ok((id, Object::Stream(Stream { dict, raw })));
+        return Ok((id, Object::Stream(Stream { dict: dict.clone(), raw: Bytes::default() }), Some((start, len))));
     }
-    Ok((id, obj))
+    Ok((id, obj, None))
+}
+
+fn advance_stream_eol(data: &[u8], lx: &mut Lexer<'_>) {
+    let mut eol = lx.pos;
+    while matches!(data.get(eol), Some(b' ' | b'\t')) {
+        eol += 1;
+    }
+    if matches!(data.get(eol), Some(b'\r' | b'\n')) {
+        lx.pos = eol;
+    }
+    match (data.get(lx.pos), data.get(lx.pos + 1)) {
+        (Some(b'\r'), Some(b'\n')) => lx.pos += 2,
+        (Some(b'\n'), _) | (Some(b'\r'), _) => lx.pos += 1,
+        _ => {}
+    }
+}
+
+fn int_might_continue_ref(buf: &[u8], pos: usize) -> bool {
+    let mut probe = Lexer::new(buf, pos);
+    probe.skip_ws();
+    if probe.peek().is_some_and(|b| b.is_ascii_digit()) {
+        let g = probe.token();
+        if g.iter().all(u8::is_ascii_digit) {
+            let _ = probe.eat_keyword(b"R");
+        }
+    }
+    probe.hit_end()
+}
+
+fn parse_indirect_windowed(
+    source: &Arc<dyn CosSource>,
+    offset: u64,
+    resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
+    endstreams: Option<&EndstreamIndex>,
+) -> Result<(ObjRef, Object), CosError> {
+    let total = source.len();
+    if offset >= total {
+        return Err(CosError::Syntax { offset: usize::try_from(offset).unwrap_or(usize::MAX), detail: "expected object header".into() });
+    }
+    let remaining = usize::try_from(total - offset).unwrap_or(usize::MAX);
+    let max_cap = remaining.min(MAX_OBJECT_WINDOW);
+    let mut win = INITIAL_OBJECT_WINDOW;
+    loop {
+        let cap = win.min(max_cap);
+        let buf = read_up_to(source.as_ref(), offset, cap, cap >= 256 * 1024).map_err(|e| CosError::Io(e.to_string()))?;
+        let at_eof = offset.saturating_add(buf.len() as u64) >= total;
+        match try_parse_indirect_window(source, &buf, offset, at_eof, resolve_length, endstreams) {
+            WindowOutcome::Done(res) => return res,
+            WindowOutcome::NeedMore if !at_eof && cap < max_cap => {
+                win = win.saturating_mul(8).min(MAX_OBJECT_WINDOW);
+            }
+            WindowOutcome::NeedMore if !at_eof && remaining > MAX_OBJECT_WINDOW => {
+                return Err(CosError::LimitExceeded("indirect object header exceeds 64 MiB window".into()));
+            }
+            WindowOutcome::NeedMore => {
+                return Err(CosError::Syntax {
+                    offset: usize::try_from(offset).unwrap_or(usize::MAX),
+                    detail: "unexpected end of object window".into(),
+                });
+            }
+        }
+    }
+}
+
+enum WindowOutcome {
+    Done(Result<(ObjRef, Object), CosError>),
+    NeedMore,
+}
+
+fn try_parse_indirect_window(
+    source: &Arc<dyn CosSource>,
+    buf: &[u8],
+    base_offset: u64,
+    at_eof: bool,
+    resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
+    endstreams: Option<&EndstreamIndex>,
+) -> WindowOutcome {
+    let abs_err = |rel: usize| base_offset.saturating_add(rel as u64).try_into().unwrap_or(usize::MAX);
+    let need_more = |lx: &Lexer<'_>| !at_eof && (lx.hit_end() || lx.pos >= buf.len().saturating_sub(16));
+    let mut lx = Lexer::new(buf, 0);
+    lx.skip_ws();
+    let num_tok = lx.token();
+    lx.skip_ws();
+    let gen_tok = lx.token();
+    if need_more(&lx) {
+        return WindowOutcome::NeedMore;
+    }
+    let parse_u = |t: &[u8]| std::str::from_utf8(t).ok().and_then(|s| s.parse::<u64>().ok());
+    let (Some(num), Some(generation)) = (parse_u(num_tok), parse_u(gen_tok)) else {
+        return WindowOutcome::Done(Err(CosError::Syntax { offset: abs_err(0), detail: "expected object header".into() }));
+    };
+    if !lx.eat_keyword(b"obj") {
+        if need_more(&lx) {
+            return WindowOutcome::NeedMore;
+        }
+        return WindowOutcome::Done(Err(CosError::Syntax { offset: abs_err(lx.pos), detail: "expected 'obj'".into() }));
+    }
+    let id = ObjRef::new(num.min(u32::MAX as u64) as u32, generation.min(u16::MAX as u64) as u16);
+    let obj = match lx.object() {
+        Ok(o) => o,
+        Err(_) if lx.eat_keyword(b"endobj") => return WindowOutcome::Done(Ok((id, Object::Null))),
+        Err(e) => {
+            if need_more(&lx) {
+                return WindowOutcome::NeedMore;
+            }
+            return WindowOutcome::Done(Err(match e {
+                CosError::Syntax { offset, detail } => CosError::Syntax { offset: abs_err(offset), detail },
+                other => other,
+            }));
+        }
+    };
+    if !at_eof && (lx.hit_end() || matches!(&obj, Object::Int(n) if *n >= 0 && int_might_continue_ref(buf, lx.pos))) {
+        return WindowOutcome::NeedMore;
+    }
+    lx.skip_ws();
+    if need_more(&lx) {
+        return WindowOutcome::NeedMore;
+    }
+    let Object::Dict(dict) = &obj else {
+        return WindowOutcome::Done(Ok((id, obj)));
+    };
+    if !lx.eat_keyword(b"stream") {
+        if need_more(&lx) {
+            return WindowOutcome::NeedMore;
+        }
+        return WindowOutcome::Done(Ok((id, obj)));
+    }
+    while matches!(buf.get(lx.pos), Some(b' ' | b'\t')) {
+        lx.pos += 1;
+    }
+    if !at_eof && lx.pos + 2 > buf.len() {
+        return WindowOutcome::NeedMore;
+    }
+    advance_stream_eol(buf, &mut lx);
+    WindowOutcome::Done(finish_windowed_stream(source, id, dict, base_offset.saturating_add(lx.pos as u64), resolve_length, endstreams))
+}
+
+fn finish_windowed_stream(
+    source: &Arc<dyn CosSource>,
+    id: ObjRef,
+    dict: &Dict,
+    stream_start: u64,
+    resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
+    endstreams: Option<&EndstreamIndex>,
+) -> Result<(ObjRef, Object), CosError> {
+    let total = source.len();
+    let declared = match dict.get(b"Length") {
+        Some(Object::Int(n)) => Some(*n),
+        Some(Object::Ref(r)) => resolve_length(*r),
+        _ => None,
+    };
+    let fits = declared.and_then(|l| usize::try_from(l).ok()).filter(|l| stream_start.checked_add(*l as u64).is_some_and(|end| end <= total));
+    let len = match fits {
+        Some(l) if check_stream_end_source(source.as_ref(), stream_start.saturating_add(l as u64)) => l,
+        _ => match find_endstream_in_source(source.as_ref(), stream_start, endstreams) {
+            Some(end) => usize::try_from(end - stream_start).map_err(|_| CosError::Syntax {
+                offset: usize::try_from(stream_start).unwrap_or(usize::MAX),
+                detail: "stream exceeds addressable memory".into(),
+            })?,
+            None => fits.ok_or_else(|| CosError::Syntax {
+                offset: usize::try_from(stream_start).unwrap_or(usize::MAX),
+                detail: "stream without endstream".into(),
+            })?,
+        },
+    };
+    let raw = Bytes::from_source_range(source, stream_start, len).ok_or_else(|| CosError::Syntax {
+        offset: usize::try_from(stream_start).unwrap_or(usize::MAX),
+        detail: "stream data past the end of the file".into(),
+    })?;
+    let mut dict = dict.clone();
+    dict.set(b"Length".to_vec(), Object::Int(raw.len() as i64));
+    Ok((id, Object::Stream(Stream { dict, raw })))
+}
+
+fn check_stream_end_source(source: &dyn CosSource, end_pos: u64) -> bool {
+    let total = source.len();
+    let mut stack = [0u8; 64];
+    let Ok(n) = read_stack_window(source, end_pos, &mut stack, false) else {
+        return false;
+    };
+    let mut lx = Lexer::new(&stack[..n], 0);
+    lx.skip_ws();
+    if !lx.hit_end() && n - lx.pos >= 32 {
+        return at_stream_end_with_eof(&stack[lx.pos..n], end_pos.saturating_add(n as u64) >= total);
+    }
+    let Ok(wider) = read_up_to(source, end_pos, 4096, false) else {
+        return false;
+    };
+    let wider_at_eof = end_pos.saturating_add(wider.len() as u64) >= total;
+    let mut lx = Lexer::new(&wider, 0);
+    lx.skip_ws();
+    at_stream_end_with_eof(wider.get(lx.pos..).unwrap_or_default(), wider_at_eof)
+}
+
+fn find_endstream_in_source(source: &dyn CosSource, from: u64, endstreams: Option<&EndstreamIndex>) -> Option<u64> {
+    let at = match endstreams {
+        Some(index) => {
+            let index = index.get_or_init(|| endstream_offsets_source(source));
+            index.get(index.partition_point(|&p| p < from)).copied()?
+        }
+        None => find_first_endstream_source(source, from)?,
+    };
+    let mut end = at;
+    let probe_from = end.saturating_sub(2).max(from);
+    let len = usize::try_from(end - probe_from).unwrap_or(0);
+    let mut tail = [0u8; 2];
+    if len > 0 && read_stack_window(source, probe_from, &mut tail, false).is_ok_and(|n| n >= len) {
+        if tail[len - 1] == b'\n' {
+            end -= 1;
+            if end > from && len >= 2 && tail[len - 2] == b'\r' {
+                end -= 1;
+            }
+        } else if tail[len - 1] == b'\r' {
+            end -= 1;
+        }
+    }
+    Some(end)
+}
+
+fn find_first_endstream_source(source: &dyn CosSource, from: u64) -> Option<u64> {
+    let total = source.len();
+    let mut window_pos = from;
+    while window_pos < total {
+        let buf = read_up_to(source, window_pos, ENDSTREAM_SCAN_CHUNK + ENDSTREAM_SCAN_OVERLAP, true).ok()?;
+        if buf.is_empty() {
+            return None;
+        }
+        let at_eof = window_pos.saturating_add(buf.len() as u64) >= total;
+        let scan_limit = if at_eof { buf.len() } else { buf.len().saturating_sub(ENDSTREAM_SCAN_OVERLAP) };
+        if scan_limit == 0 {
+            return None;
+        }
+        for i in 0..scan_limit {
+            if buf.get(i..i + 9) == Some(b"endstream") && endstream_at(&buf, i) {
+                #[cfg(test)]
+                ENDSTREAM_SCAN.with(|c| c.set(c.get() + i + 9));
+                return Some(window_pos.saturating_add(i as u64));
+            }
+        }
+        #[cfg(test)]
+        ENDSTREAM_SCAN.with(|c| c.set(c.get() + scan_limit));
+        window_pos = window_pos.saturating_add(scan_limit as u64);
+    }
+    None
 }
 
 /// Whether `rest`, what follows a stream's /Length bytes with white space skipped, is where the
@@ -536,6 +869,10 @@ fn parse_indirect_in(
 /// stops, is not, and the search for `endstream` runs instead. So does anything else but the end
 /// of the data.
 fn at_stream_end(rest: &[u8]) -> bool {
+    at_stream_end_with_eof(rest, true)
+}
+
+fn at_stream_end_with_eof(rest: &[u8], at_eof: bool) -> bool {
     let mut lx = Lexer::new(rest, 0);
     if lx.eat_keyword(b"endstream") {
         return true;
@@ -544,7 +881,7 @@ fn at_stream_end(rest: &[u8]) -> bool {
     let endobj = lx.eat_keyword(b"endobj");
     lx.skip_ws();
     if lx.pos >= rest.len() {
-        return true;
+        return at_eof;
     }
     if !(misspelt || endobj) {
         return false;
@@ -571,7 +908,8 @@ fn find_endstream(data: &[u8], from: usize, endstreams: Option<&EndstreamIndex>)
     let at = match endstreams {
         Some(index) => {
             let index = index.get_or_init(|| endstream_offsets(data));
-            index.get(index.partition_point(|&p| p < from)).copied()?
+            let pos = index.get(index.partition_point(|&p| p < from as u64)).copied()?;
+            usize::try_from(pos).ok()?
         }
         None => {
             let hay = data.get(from..)?;

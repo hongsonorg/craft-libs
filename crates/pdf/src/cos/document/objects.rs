@@ -1,28 +1,117 @@
 use std::collections::HashSet;
+use std::ops::Range;
 
 use super::reader::find;
 use super::state::{
-    LENGTHS, LoadGuard, ObjStm, ObjectReader, ReadFrame, ReadState, ScanLengths, Slot, SourceIdentity, loaded_bytes, loading, note_overlay_read,
-    note_read, objstm_member, overlay_reads,
+    LENGTHS, LoadGuard, ObjStm, ObjectReader, ReadFrame, ReadState, ScanLengths, Slot, SourceIdentity, held_bytes, loaded_bytes, loading,
+    note_overlay_read, note_read, objstm_member, overlay_reads,
 };
 use super::xref::{Revision, XrefEntry, XrefIndex};
 use super::{
-    Arc, CosError, Cow, Dict, Document, Lexer, MAX_DECODED, MAX_JBIG2_GLOBALS, ObjRef, Object, Stream, is_whitespace, parse_indirect_shared,
+    Arc, CosError, Cow, Dict, Document, Lexer, MAX_DECODED, MAX_JBIG2_GLOBALS, ObjRef, Object, Stream, is_whitespace, parse_indirect_from_source,
 };
+use crate::cos::bytes::{CosSource, read_stack_window, read_up_to, source_read_range};
 
 /// The most decoded `/JBIG2Globals` a document keeps for its images to share (see
 /// `Document::jbig2_globals`): two streams at [`MAX_JBIG2_GLOBALS`].
 const JBIG2_GLOBALS_HELD: usize = 2 * MAX_JBIG2_GLOBALS;
 
 impl Document {
+    /// Random-access backing source of this document.
+    pub fn source(&self) -> &Arc<dyn CosSource> {
+        &self.source
+    }
+
+    /// Total byte length of this document's backing source.
+    pub fn byte_len(&self) -> u64 {
+        self.source.len()
+    }
+
+    /// Returns `true` when backed by a non-contiguous/paged [`CosSource`].
+    pub fn is_paged(&self) -> bool {
+        self.source.as_slice().is_none()
+    }
+
+    /// Contiguous backing `Arc<Vec<u8>>` if this document is in-memory (`None` when paged).
+    pub fn as_bytes(&self) -> Option<&Arc<Vec<u8>>> {
+        self.source.as_arc_vec()
+    }
+
+    /// Contiguous in-memory bytes (for small/in-memory documents; panics on paged sources).
+    #[allow(clippy::expect_used)]
     pub fn bytes(&self) -> &Arc<Vec<u8>> {
-        &self.data
+        self.source.as_arc_vec().expect("Document::bytes() called on a paged CosSource; use byte_len(), source(), or read_bytes_range()")
+    }
+
+    /// Reads a byte range from the underlying [`CosSource`] (borrowed when in-memory).
+    pub fn read_bytes_range(&self, range: Range<u64>) -> std::io::Result<Cow<'_, [u8]>> {
+        source_read_range(self.source.as_ref(), range, false)
+    }
+
+    /// Reads a byte range from the underlying [`CosSource`] bypassing page caches.
+    pub fn read_bytes_range_uncached(&self, range: Range<u64>) -> std::io::Result<Cow<'_, [u8]>> {
+        source_read_range(self.source.as_ref(), range, true)
+    }
+
+    /// Resident bytes currently held by this document's COS caches (`cache`, `objstms`, `overlay`).
+    pub fn cache_bytes(&self) -> usize {
+        let obj_bytes = self.cache.lock().map_or(0, |c| c.owned());
+        let stm_bytes = self.objstms.lock().map_or(0, |streams| {
+            streams.values().fold(0usize, |bytes, stream| {
+                bytes
+                    .saturating_add(stream.data.capacity())
+                    .saturating_add(stream.index.capacity().saturating_mul(std::mem::size_of::<Option<(u32, usize)>>()))
+            })
+        });
+        let overlay_bytes = self.overlay.values().fold(0usize, |acc, slot| {
+            let slot_cost = std::mem::size_of::<(u32, Slot)>().saturating_add(match slot {
+                Slot::Set(_, o) | Slot::RepairedSet(_, _, o) => held_bytes(o, &self.source, 0),
+                Slot::Freed(_) => 0,
+            });
+            acc.saturating_add(slot_cost)
+        });
+        obj_bytes.saturating_add(stm_bytes).saturating_add(overlay_bytes)
+    }
+
+    /// Evicts cached parsed objects and decoded object streams down to `max_bytes` without
+    /// altering edited `overlay` slots or detaching snapshot locks.
+    pub fn trim_caches(&self, max_bytes: usize) {
+        if max_bytes == 0 {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.clear();
+            }
+            if let Ok(mut streams) = self.objstms.lock() {
+                streams.clear();
+            }
+            return;
+        }
+        let stm_bytes = self.objstms.lock().map_or(0, |streams| {
+            streams.values().fold(0usize, |bytes, stream| {
+                bytes
+                    .saturating_add(stream.data.capacity())
+                    .saturating_add(stream.index.capacity().saturating_mul(std::mem::size_of::<Option<(u32, usize)>>()))
+            })
+        });
+        let obj_bytes = self.cache.lock().map_or(0, |c| c.owned());
+        if obj_bytes.saturating_add(stm_bytes) <= max_bytes {
+            return;
+        }
+        if stm_bytes > 0
+            && let Ok(mut streams) = self.objstms.lock()
+        {
+            streams.clear();
+        }
+        if obj_bytes > max_bytes
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            cache.clear();
+        }
     }
 
     /// Identity of the original bytes, xref and authenticated decode context. Edits and
     /// clones preserve it; reopening (including after any save) produces a new identity.
     pub fn source_identity(&self) -> SourceIdentity {
-        SourceIdentity(Arc::downgrade(&self.source_identity))
+        SourceIdentity(Arc::downgrade(&self.source_identity), self.source.len(), self.source_uid)
     }
 
     /// What the document reads as now (see [`ReadState`]): unlike [`Self::source_identity`], it
@@ -66,19 +155,38 @@ impl Document {
     }
 
     /// Where each revision of the file ends (oldest first): the byte after the `%%EOF` (and its
-    /// end-of-line) that closes its cross-reference section. `data[..end]` is that revision as it
+    /// end-of-line) that closes its cross-reference section. `source[..end]` is that revision as it
     /// was saved. A linearized file's first-page section belongs to the revision it precedes, so
     /// ends only ever increase. Empty for a reconstructed file.
     pub fn revision_ends(&self) -> Vec<usize> {
-        let d = &self.data[..];
-        let mut ends: Vec<usize> = Vec::with_capacity(self.revisions.len());
-        for r in self.revisions.iter() {
-            let from = (r.xref_offset as usize).saturating_add(self.header_offset).min(d.len());
-            let Some(at) = d[from..].windows(5).position(|w| w == b"%%EOF") else { continue };
-            let mut end = from + at + 5;
-            while end < d.len() && matches!(d[end], b'\r' | b'\n') && end - (from + at + 5) < 2 {
-                end += 1;
+        self.revision_end_offsets().into_iter().filter_map(|e| usize::try_from(e).ok()).collect()
+    }
+
+    /// 64-bit byte offsets where each revision of the file ends (supports `> 4 GiB` and wasm32).
+    pub fn revision_end_offsets(&self) -> Vec<u64> {
+        let mut ends: Vec<u64> = Vec::with_capacity(self.revisions.len());
+        if let Some(d) = self.source.as_slice() {
+            for r in self.revisions.iter() {
+                let raw_from = if r.header_relative { r.xref_offset.saturating_add(self.header_offset as u64) } else { r.xref_offset };
+                let from = usize::try_from(raw_from).unwrap_or(d.len()).min(d.len());
+                let Some(at) = d[from..].windows(5).position(|w| w == b"%%EOF") else { continue };
+                let mut end = from + at + 5;
+                while end < d.len() && matches!(d[end], b'\r' | b'\n') && end - (from + at + 5) < 2 {
+                    end += 1;
+                }
+                let end = end as u64;
+                match ends.last_mut() {
+                    Some(last) if end <= *last => {}
+                    _ => ends.push(end),
+                }
             }
+            return ends;
+        }
+        let total = self.source.len();
+        for r in self.revisions.iter() {
+            let raw_from = if r.header_relative { r.xref_offset.saturating_add(self.header_offset as u64) } else { r.xref_offset };
+            let from = raw_from.min(total);
+            let Some(end) = find_eof_end_source(self.source.as_ref(), from, total) else { continue };
             match ends.last_mut() {
                 Some(last) if end <= *last => {}
                 _ => ends.push(end),
@@ -124,8 +232,8 @@ impl Document {
     /// Why an object listed at `offset` could not be read: what parsing it there, without resolving
     /// an indirect `/Length`, found. A best account, not the only one: the reader also tried
     /// elsewhere.
-    fn why_unreadable(&self, offset: usize) -> String {
-        match parse_indirect_shared(&self.data, offset, &|_| None, &self.endstreams) {
+    fn why_unreadable(&self, offset: u64) -> String {
+        match parse_indirect_from_source(&self.source, offset, &|_| None, Some(&self.endstreams)) {
             Err(e) => e.to_string(),
             Ok(_) => "no readable copy was found at its cross-reference offset or elsewhere in the file".into(),
         }
@@ -152,7 +260,7 @@ impl Document {
 
     /// Where object `num` is stored in the file (ignoring unsaved edits).
     pub fn xref_entry(&self, num: u32) -> Option<XrefEntry> {
-        self.entries.lookup(num, &self.data)
+        self.entries.lookup(num, self.source.as_slice().unwrap_or(&[]))
     }
 
     /// Cross-reference entries this reader did not take at face value, as (byte offset of the
@@ -175,9 +283,9 @@ impl Document {
         match self.xref_entry(num) {
             None | Some(XrefEntry::Free { .. }) => true,
             Some(XrefEntry::InFile { offset, generation }) => {
-                let at = |off: usize| matches!(parse_indirect_shared(&self.data, off, &|_| None, &self.endstreams), Ok((id, _)) if id == ObjRef::new(num, generation));
+                let at = |off: u64| matches!(parse_indirect_from_source(&self.source, off, &|_| None, Some(&self.endstreams)), Ok((id, _)) if id == ObjRef::new(num, generation));
                 // Offsets may count from a header that does not start the file.
-                usize::try_from(offset).is_ok_and(|off| at(off) || (self.header_offset != 0 && at(off.saturating_add(self.header_offset))))
+                at(offset) || (self.header_offset != 0 && offset.checked_add(self.header_offset as u64).is_some_and(at))
             }
             Some(XrefEntry::InStream { stream, index }) => self
                 .objstm(stream)
@@ -208,7 +316,7 @@ impl Document {
             Some(Slot::Set(generation, _)) => r.generation == *generation,
             Some(Slot::RepairedSet(generation, alias, _)) => r.generation == *generation || r.generation == *alias,
             Some(Slot::Freed(_)) => false,
-            None => match self.entries.lookup(r.num, &self.data) {
+            None => match self.entries.lookup(r.num, self.source.as_slice().unwrap_or(&[])) {
                 Some(XrefEntry::InFile { offset, generation }) => {
                     r.generation == generation || self.indexed_header_reference(r.num, offset) == Some(r)
                 }
@@ -229,7 +337,7 @@ impl Document {
             Some(Slot::Set(generation, _)) => vec![*generation],
             Some(Slot::RepairedSet(generation, alias, _)) => vec![*generation, *alias],
             Some(Slot::Freed(_)) => Vec::new(),
-            None => match self.entries.lookup(num, &self.data) {
+            None => match self.entries.lookup(num, self.source.as_slice().unwrap_or(&[])) {
                 Some(XrefEntry::InFile { offset, generation }) => {
                     std::iter::once(generation).chain(self.indexed_header_reference(num, offset).map(|h| h.generation)).collect()
                 }
@@ -259,8 +367,7 @@ impl Document {
     /// relative to a shifted PDF header) can establish this additional generation. A small
     /// window bounds hostile whitespace/tokens; ordinary xref-matching reads are unchanged.
     pub(super) fn indexed_header_reference(&self, num: u32, offset: u64) -> Option<ObjRef> {
-        let at = |off: usize| {
-            let bytes = self.data.get(off..off.saturating_add(128).min(self.data.len()))?;
+        let parse_hdr = |bytes: &[u8]| {
             let mut lexer = Lexer::new(bytes, 0);
             lexer.skip_ws();
             let number = std::str::from_utf8(lexer.token()).ok()?.parse::<u32>().ok()?;
@@ -268,8 +375,18 @@ impl Document {
             let generation = std::str::from_utf8(lexer.token()).ok()?.parse::<u16>().ok()?;
             (number == num && lexer.eat_keyword(b"obj")).then_some(ObjRef::new(number, generation))
         };
-        let off = usize::try_from(offset).ok()?;
-        at(off).or_else(|| if self.header_offset == 0 { None } else { off.checked_add(self.header_offset).and_then(at) })
+        let at = |off: u64| {
+            if let Some(data) = self.source.as_slice() {
+                let off = usize::try_from(off).ok()?;
+                let bytes = data.get(off..off.saturating_add(128).min(data.len()))?;
+                parse_hdr(bytes)
+            } else {
+                let mut stack = [0u8; 128];
+                let n = read_stack_window(self.source.as_ref(), off, &mut stack, false).ok()?;
+                (n > 0).then(|| parse_hdr(&stack[..n])).flatten()
+            }
+        };
+        at(offset).or_else(|| if self.header_offset == 0 { None } else { offset.checked_add(self.header_offset as u64).and_then(at) })
     }
 
     /// Add at most one bounded diagnostic per object. False stops diagnostic probing only;
@@ -299,11 +416,17 @@ impl Document {
         match &*self.entries {
             XrefIndex::Materialized(_, notes) => log.extend(notes.iter().cloned()),
             XrefIndex::Compact { revisions, .. } => {
+                // On paged sources (500 MB–2 GB+), iterating every XRef object offset on open
+                // would cause an eager random-read seek storm; `indexed_header_reference` still
+                // probes lazily on demand when objects are accessed.
+                let Some(data) = self.source.as_slice() else {
+                    return;
+                };
                 let mut recorded = HashSet::new();
                 for revision in revisions {
                     for section in std::iter::once(&revision.primary).chain(revision.hybrid.iter()) {
                         for num in section.numbers() {
-                            if let Some(entry) = section.lookup(num, &self.data)
+                            if let Some(entry) = section.lookup(num, data)
                                 && !self.inspect_xref_generation_repair(num, entry, &mut recorded, log)
                             {
                                 return;
@@ -477,9 +600,12 @@ impl Document {
         let filter = |e: crate::filters::FilterError| CosError::Filter(e.to_string());
         let chain = s.readable_filters().map_err(filter)?;
         // The filters before the image codec, such as ASCII85Decode, are undone first.
-        let undo = |before: &[(crate::filters::Filter, crate::filters::Params)], work: &mut u64| match before {
-            [] => Ok(Cow::Borrowed(&s.raw[..])),
-            _ => crate::filters::decode_tolerant_within(before, &s.raw, max, work).map(Cow::Owned).map_err(filter),
+        let undo = |before: &[(crate::filters::Filter, crate::filters::Params)], work: &mut u64| {
+            let raw = s.raw.try_as_slice().map_err(|e| CosError::Io(e.to_string()))?;
+            match before {
+                [] => Ok(Cow::Borrowed(raw)),
+                _ => crate::filters::decode_tolerant_within(before, raw, max, work).map(Cow::Owned).map_err(filter),
+            }
         };
         // `/Width` and `/Height` are read as given directly, as every caller reads them first: one
         // given by reference has the image refused there, before it gets here.
@@ -550,7 +676,7 @@ impl Document {
         let data = Arc::new(data);
         // A poisoned lock only means nothing is kept.
         if let (Some(num), Ok(mut kept)) = (held, self.jbig2_globals.lock()) {
-            let total = kept.values().map(|g| g.len()).fold(data.len(), usize::saturating_add);
+            let total = kept.values().map(|g| Vec::len(g)).fold(Vec::len(&data), usize::saturating_add);
             if total <= JBIG2_GLOBALS_HELD {
                 kept.insert(num, data.clone());
             }
@@ -597,7 +723,7 @@ impl Document {
         if overlay_reads() == edits_read && !matches!(loaded, Err(CosError::Poisoned)) {
             // The editing cache is bounded like the scan reader's: re-parsing a file-backed view
             // is cheap, and returned objects outlive eviction.
-            self.cache.lock().map_err(|_| CosError::Poisoned)?.insert(num, loaded.clone(), loaded_bytes(&loaded, &self.data), reads);
+            self.cache.lock().map_err(|_| CosError::Poisoned)?.insert(num, loaded.clone(), loaded_bytes(&loaded, &self.source), reads, &self.source);
             self.evict_editor_cache_if_over_budget(num)?;
         }
         loaded
@@ -693,7 +819,7 @@ impl Document {
     }
 
     /// Opened with a tighter stream limit than editing uses ([`Document::open_with_stream_limit`]).
-    pub(crate) fn stream_limited(&self) -> bool {
+    pub fn stream_limited(&self) -> bool {
         self.stream_limit < crate::cos::object::MAX_DECODED
     }
 
@@ -708,24 +834,37 @@ impl Document {
         if depth > 16 {
             return Err(CosError::Syntax { offset: 0, detail: "reference cycle while loading".into() });
         }
-        match self.entries.lookup(num, &self.data) {
+        match self.entries.lookup(num, self.source.as_slice().unwrap_or(&[])) {
             None | Some(XrefEntry::Free { .. }) => Ok(Object::Null),
             Some(XrefEntry::InFile { offset, .. }) => {
                 let resolve = |r: ObjRef| self.stream_length(r);
-                let off = offset as usize;
-                let at = |off: usize| match parse_indirect_shared(&self.data, off, &resolve, &self.endstreams) {
-                    Ok((id, o)) if id.num == num => Some(self.decrypted(id, o)),
-                    _ => None,
+                let at = |off: u64| -> Result<Option<Object>, CosError> {
+                    match parse_indirect_from_source(&self.source, off, &resolve, Some(&self.endstreams)) {
+                        Ok((id, o)) if id.num == num => self.decrypted(id, o).map(Some),
+                        Err(e @ (CosError::Io(_) | CosError::LimitExceeded(_))) => Err(e),
+                        _ => Ok(None),
+                    }
                 };
                 // Offsets relative to a shifted header, or simply wrong: try both fixes.
-                at(off)
-                    .or_else(|| if self.header_offset == 0 { None } else { at(off.saturating_add(self.header_offset)) })
-                    .or_else(|| self.located.get(&num).and_then(|(o, _)| usize::try_from(*o).ok()).and_then(at))
-                    .or_else(|| self.scan_for(num).map(|(id, o)| self.decrypted(id, o)))
-                    .ok_or_else(|| {
-                        self.note_unreadable(num, || self.why_unreadable(off));
-                        CosError::MissingObject(num)
-                    })
+                if let Some(o) = at(offset)? {
+                    return Ok(o);
+                }
+                if self.header_offset != 0
+                    && let Some(shifted) = offset.checked_add(self.header_offset as u64)
+                    && let Some(o) = at(shifted)?
+                {
+                    return Ok(o);
+                }
+                if let Some((o, _)) = self.located.get(&num)
+                    && let Some(obj) = at(*o)?
+                {
+                    return Ok(obj);
+                }
+                if let Some((id, o)) = self.scan_for(num)? {
+                    return self.decrypted(id, o);
+                }
+                self.note_unreadable(num, || self.why_unreadable(offset));
+                Err(CosError::MissingObject(num))
             }
             Some(XrefEntry::InStream { stream, index }) => {
                 let stm = self.objstm(stream)?;
@@ -756,10 +895,14 @@ impl Document {
         let edits_read = overlay_reads();
         let loaded = match self.try_get(num) {
             Ok(o) if matches!(*o, Object::Stream(_)) => o,
+            Err(e @ (CosError::Io(_) | CosError::LimitExceeded(_))) => return Err(e),
             _ if self.overlay.contains_key(&num) || matches!(self.xref_entry(num), Some(XrefEntry::Free { .. })) => {
                 return Err(CosError::MissingObject(num));
             }
-            _ => Arc::new(self.scan_for(num).map(|(id, o)| self.decrypted(id, o)).ok_or(CosError::MissingObject(num))?),
+            _ => {
+                let (id, o) = self.scan_for(num)?.ok_or(CosError::MissingObject(num))?;
+                Arc::new(self.decrypted(id, o)?)
+            }
         };
         let Object::Stream(s) = &*loaded else { return Err(CosError::MissingObject(num)) };
         let n = s.dict.int(b"N").unwrap_or(0).clamp(0, 1_000_000) as usize;
@@ -819,48 +962,101 @@ impl Document {
 
     /// Last-resort lookup: scan the file for `num G obj`. What isn't there is remembered: each miss
     /// reads the whole file, and a file can refer to such an object from everywhere.
-    fn scan_for(&self, num: u32) -> Option<(ObjRef, Object)> {
+    fn scan_for(&self, num: u32) -> Result<Option<(ObjRef, Object)>, CosError> {
         if self.unfound.lock().is_ok_and(|unfound| unfound.contains(&num)) {
-            return None;
+            return Ok(None);
         }
         #[cfg(test)]
         super::tests::FILE_SCANS.with(|scans| scans.set(scans.get() + 1));
         let needle = format!("{num} ");
-        let data = &self.data;
+        let needle_bytes = needle.as_bytes();
         let budget = ScanLengths::enter();
         let resolve = |r: ObjRef| if budget.take() { self.stream_length(r) } else { None };
-        let mut found = None;
-        let mut i = 0;
-        while let Some(p) = find(data, needle.as_bytes(), i, data.len()) {
-            i = p + 1;
-            if p > 0 && !is_whitespace(data[p - 1]) {
-                continue;
-            }
-            // An indirect `/Length` is resolved, as at the object's offset, or a stream that ends
-            // in a misspelt `endstream` is searched on into a later object's. A header that parses
-            // as far as the `/Length` starts with `num` itself, after white space. A budget shared
-            // with the scans this leads to bounds how often the file is read again ([`ScanLengths`]).
-            if let Ok((id, o)) = parse_indirect_shared(data, p, &resolve, &self.endstreams)
-                && id.num == num
-            {
-                found = Some((id, o)); // keep the last (newest) definition
-            }
-        }
+        let found = if self.source.as_slice().is_some() {
+            self.scan_for_slice(num, needle_bytes, &resolve)?
+        } else {
+            self.scan_for_chunked(num, needle_bytes, &resolve)?
+        };
         if found.is_none()
             && let Ok(mut unfound) = self.unfound.lock()
         {
             unfound.insert(num);
         }
-        found
+        Ok(found)
+    }
+
+    fn scan_for_slice(&self, num: u32, needle_bytes: &[u8], resolve: &dyn Fn(ObjRef) -> Option<i64>) -> Result<Option<(ObjRef, Object)>, CosError> {
+        let Some(data) = self.source.as_slice() else {
+            return Ok(None);
+        };
+        let mut found = None;
+        let mut i = 0;
+        while let Some(p) = find(data, needle_bytes, i, data.len()) {
+            i = p + 1;
+            if p > 0 && !is_whitespace(data[p - 1]) {
+                continue;
+            }
+            match parse_indirect_from_source(&self.source, p as u64, resolve, Some(&self.endstreams)) {
+                Ok((id, o)) if id.num == num => found = Some((id, o)),
+                Err(e @ (CosError::Io(_) | CosError::LimitExceeded(_))) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    fn scan_for_chunked(&self, num: u32, needle_bytes: &[u8], resolve: &dyn Fn(ObjRef) -> Option<i64>) -> Result<Option<(ObjRef, Object)>, CosError> {
+        const CHUNK: usize = 256 * 1024;
+        let overlap = needle_bytes.len() + 4;
+        let total = self.source.len();
+        let mut found = None;
+        let mut pos = 0u64;
+        while pos < total {
+            let buf = read_up_to(self.source.as_ref(), pos, CHUNK + overlap, true).map_err(|e| CosError::Io(e.to_string()))?;
+            if buf.is_empty() {
+                break;
+            }
+            let at_eof = pos.saturating_add(buf.len() as u64) >= total;
+            let scan_limit = if at_eof { buf.len() } else { buf.len().saturating_sub(overlap) };
+            if scan_limit == 0 {
+                break;
+            }
+            let mut i = 0usize;
+            while let Some(p) = find(&buf, needle_bytes, i, scan_limit + needle_bytes.len().min(buf.len() - scan_limit)) {
+                i = p + 1;
+                if p >= scan_limit {
+                    break;
+                }
+                let abs = pos.saturating_add(p as u64);
+                let prev_ok = if p > 0 {
+                    is_whitespace(buf[p - 1])
+                } else if abs == 0 {
+                    true
+                } else {
+                    let mut prev = [0u8; 1];
+                    read_stack_window(self.source.as_ref(), abs - 1, &mut prev, true).map_err(|e| CosError::Io(e.to_string()))? == 1
+                        && is_whitespace(prev[0])
+                };
+                if prev_ok {
+                    match parse_indirect_from_source(&self.source, abs, resolve, Some(&self.endstreams)) {
+                        Ok((id, o)) if id.num == num => found = Some((id, o)),
+                        Err(e @ (CosError::Io(_) | CosError::LimitExceeded(_))) => return Err(e),
+                        _ => {}
+                    }
+                }
+            }
+            pos = pos.saturating_add(scan_limit as u64);
+        }
+        Ok(found)
     }
 
     // ── editing ─────────────────────────────────────────────────────────────────────────────
 
-    /// Stream data still pointing into another document's file would keep that whole file
+    /// Stream data still pointing into another document's source would keep that whole source
     /// alive for as long as this edit exists: give it a buffer of its own (just its bytes).
     fn adopt(&self, obj: Object) -> Object {
         match obj {
-            Object::Stream(mut s) if s.raw.borrows_other_than(&self.data) => {
+            Object::Stream(mut s) if s.raw.borrows_other_than_source(&self.source) => {
                 s.raw = s.raw.detached();
                 Object::Stream(s)
             }
@@ -900,7 +1096,7 @@ impl Document {
         match self.overlay.get(&r.num) {
             Some(Slot::RepairedSet(generation, alias, _)) => Some(if r.generation == *generation { *alias } else { *generation }),
             Some(_) => None,
-            None => match self.entries.lookup(r.num, &self.data) {
+            None => match self.entries.lookup(r.num, self.source.as_slice().unwrap_or(&[])) {
                 Some(XrefEntry::InFile { offset, generation }) => self.indexed_header_reference(r.num, offset).and_then(|header| {
                     (header.generation != generation).then_some(if r.generation == generation { header.generation } else { generation })
                 }),
@@ -921,7 +1117,7 @@ impl Document {
     /// Exhausted hints fall back to gaps without replacing source or overlay objects.
     fn allocate_num(&mut self) -> u32 {
         let mut num = if self.next_num == u32::MAX { 1 } else { self.next_num.max(1) };
-        while self.entries.lookup(num, &self.data).is_some() || self.overlay.contains_key(&num) {
+        while self.entries.lookup(num, self.source.as_slice().unwrap_or(&[])).is_some() || self.overlay.contains_key(&num) {
             num = if num == u32::MAX - 1 { 1 } else { num + 1 };
         }
         self.next_num = self.next_num.max(num.saturating_add(1));
@@ -1024,7 +1220,7 @@ impl Document {
         match self.overlay.get(&num) {
             Some(Slot::Set(g, _) | Slot::RepairedSet(g, _, _)) => *g,
             Some(Slot::Freed(g)) => *g,
-            None => match self.entries.lookup(num, &self.data) {
+            None => match self.entries.lookup(num, self.source.as_slice().unwrap_or(&[])) {
                 Some(XrefEntry::InFile { generation, .. }) => generation,
                 Some(XrefEntry::Free { next_generation }) => next_generation,
                 _ => 0,
@@ -1045,7 +1241,7 @@ impl Document {
 
     /// All object numbers known (file and overlay), excluding freed ones.
     pub fn object_numbers(&self) -> Vec<u32> {
-        let source_numbers = self.entries.object_numbers(&self.data);
+        let source_numbers = self.entries.object_numbers(self.source.as_slice().unwrap_or(&[]));
         let mut numbers = Vec::with_capacity(source_numbers.len().max(self.overlay.len()));
         let mut source = source_numbers.into_iter().peekable();
         for (&num, slot) in &self.overlay {
@@ -1071,12 +1267,53 @@ impl Document {
         Document::open(bytes)
     }
 
+    /// Rebase this document on a [`CosSource`] written by a streaming save.
+    pub fn reopen_source_after_save(&self, source: Arc<dyn CosSource>) -> Result<Self, CosError> {
+        Document::open_source(source, None)
+    }
+
     // ── cross-reference parsing ─────────────────────────────────────────────────────────────
 
     pub(super) fn root_is_catalog(&self) -> bool {
         let Some(r) = self.root() else { return false };
         matches!(self.try_get_reference(r).as_deref(), Ok(Object::Dict(d)) if d.name(b"Type") == Some(b"Catalog") || d.contains(b"Pages"))
     }
+}
+
+fn find_eof_end_source(source: &dyn CosSource, from: u64, total: u64) -> Option<u64> {
+    const CHUNK: usize = 64 * 1024;
+    const OVERLAP: usize = 8;
+    let mut pos = from;
+    while pos < total {
+        let buf = read_up_to(source, pos, CHUNK + OVERLAP, true).ok()?;
+        if buf.is_empty() {
+            return None;
+        }
+        let at_eof = pos.saturating_add(buf.len() as u64) >= total;
+        let scan_limit = if at_eof { buf.len() } else { buf.len().saturating_sub(OVERLAP) };
+        if scan_limit == 0 {
+            return None;
+        }
+        let window_slice = &buf[..scan_limit.saturating_add(4).min(buf.len())];
+        if let Some(at) = window_slice.windows(5).position(|w| w == b"%%EOF")
+            && at < scan_limit
+        {
+            let mut eof_end = pos.saturating_add(at as u64).saturating_add(5);
+            let mut tail = [0u8; 2];
+            if let Ok(n) = read_stack_window(source, eof_end, &mut tail, true) {
+                for &b in tail.iter().take(n) {
+                    if matches!(b, b'\r' | b'\n') {
+                        eof_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            return Some(eof_end);
+        }
+        pos = pos.saturating_add(scan_limit as u64);
+    }
+    None
 }
 
 /// The `/DecodeParms` entries the decoders read (ISO 32000-2 Tables 8, 11 and 13: the Flate and

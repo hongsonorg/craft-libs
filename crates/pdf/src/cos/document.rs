@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::cos::CosError;
+use crate::cos::bytes::CosSource;
 use crate::cos::object::{Dict, MAX_DECODED, MAX_JBIG2_GLOBALS, ObjRef, Object, Stream};
-use crate::cos::parser::{EndstreamIndex, Lexer, is_whitespace, parse_indirect, parse_indirect_shared};
+use crate::cos::parser::{EndstreamIndex, Lexer, is_whitespace, parse_indirect_from_source};
 
 mod objects;
 mod open;
@@ -35,10 +36,11 @@ pub use xref::{Revision, XrefEntry};
 
 #[derive(Clone)]
 pub struct Document {
-    data: Arc<Vec<u8>>,
-    /// Where `endstream` occurs in `data`; see [`EndstreamIndex`].
+    source: Arc<dyn CosSource>,
+    /// Where `endstream` occurs in `source`; see [`EndstreamIndex`].
     endstreams: Arc<EndstreamIndex>,
     source_identity: Arc<()>,
+    source_uid: u64,
     entries: Arc<XrefIndex>,
     trailer: Dict,
     revisions: Arc<Vec<Revision>>,
@@ -90,7 +92,12 @@ pub struct Document {
 
 impl std::fmt::Debug for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Document").field("bytes", &self.data.len()).field("xref", &self.entries).field("edits", &self.overlay.len()).finish()
+        f.debug_struct("Document")
+            .field("bytes", &self.source.len())
+            .field("paged", &(self.source.as_slice().is_none()))
+            .field("xref", &self.entries)
+            .field("edits", &self.overlay.len())
+            .finish()
     }
 }
 

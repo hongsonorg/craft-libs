@@ -1,5 +1,6 @@
 use super::xref::XrefEntry;
 use super::{Arc, BTreeMap, CosError, Dict, Document, HashMap, ObjRef, Object, Weak};
+use crate::cos::bytes::CosSource;
 
 thread_local! {
     /// The objects being loaded on this thread, innermost last (see `Document::try_get`).
@@ -189,8 +190,8 @@ pub(super) fn loading() -> bool {
 pub(super) type Loaded = Result<Arc<Object>, CosError>;
 
 /// The bytes a load result holds of its own ([`held_bytes`]); a failure holds none.
-pub(super) fn loaded_bytes(loaded: &Loaded, data: &Arc<Vec<u8>>) -> usize {
-    loaded.as_ref().map_or(0, |o| held_bytes(o, data, 0))
+pub(super) fn loaded_bytes(loaded: &Loaded, source: &Arc<dyn CosSource>) -> usize {
+    loaded.as_ref().map_or(0, |o| held_bytes(o, source, 0))
 }
 
 impl Drop for LoadGuard {
@@ -294,11 +295,18 @@ pub(super) enum Slot {
 /// retains neither the input bytes nor the parsed document. Weak ownership prevents an
 /// expired identity from matching a later allocation at the same address.
 #[derive(Clone, Debug)]
-pub struct SourceIdentity(pub(super) Weak<()>);
+pub struct SourceIdentity(pub(super) Weak<()>, pub(super) u64, pub(super) u64);
+
+impl SourceIdentity {
+    /// Monotonic identifier distinguishing distinct opened/authenticated `CosSource` contexts.
+    pub fn id(&self) -> u64 {
+        self.2
+    }
+}
 
 impl PartialEq for SourceIdentity {
     fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
+        self.0.ptr_eq(&other.0) && self.1 == other.1 && self.2 == other.2
     }
 }
 
@@ -411,6 +419,7 @@ thread_local! {
 #[derive(Default)]
 pub(crate) struct ObjectCache {
     entries: HashMap<u32, (Loaded, usize, Reads)>,
+    lazy_streams: HashMap<u32, Vec<crate::cos::Bytes>>,
     owned: usize,
 }
 
@@ -426,10 +435,19 @@ impl ObjectCache {
     }
 
     /// Keep what loading `num` gave, which holds `owned` bytes ([`loaded_bytes`]), and what it read.
-    pub(super) fn insert(&mut self, num: u32, object: Loaded, owned: usize, reads: Reads) {
+    pub(super) fn insert(&mut self, num: u32, object: Loaded, owned: usize, reads: Reads, source: &Arc<dyn CosSource>) {
+        let mut lazy = Vec::new();
+        if let Ok(obj) = &object {
+            collect_lazy_streams(obj, source, &mut lazy, 0);
+        }
         let owned = owned.saturating_add(reads.bytes());
         if let Some((_, before, _)) = self.entries.insert(num, (object, owned, reads)) {
             self.owned = self.owned.saturating_sub(before);
+        }
+        if lazy.is_empty() {
+            self.lazy_streams.remove(&num);
+        } else {
+            self.lazy_streams.insert(num, lazy);
         }
         self.owned = self.owned.saturating_add(owned);
     }
@@ -443,18 +461,23 @@ impl ObjectCache {
         self.entries.is_empty()
     }
 
-    /// The bytes the cached objects hold between them.
+    /// The bytes the cached objects hold between them (including any `Bytes::SourceRange`
+    /// streams that materialized via `OnceLock` after initial insertion).
     pub(crate) fn owned(&self) -> usize {
-        self.owned
+        let late_materialized =
+            self.lazy_streams.values().flatten().filter(|b| b.is_materialized()).fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        self.owned.saturating_add(late_materialized)
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.lazy_streams.clear();
         self.owned = 0;
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&u32) -> bool) {
         self.entries.retain(|num, _| keep(num));
+        self.lazy_streams.retain(|num, _| self.entries.contains_key(num));
         self.owned = self.entries.values().fold(0usize, |n, (_, owned, _)| n.saturating_add(*owned));
     }
 
@@ -464,20 +487,42 @@ impl ObjectCache {
     }
 }
 
+fn collect_lazy_streams(object: &Object, source: &Arc<dyn CosSource>, out: &mut Vec<crate::cos::Bytes>, depth: usize) {
+    if depth > OWNED_BYTES_DEPTH {
+        return;
+    }
+    match object {
+        Object::Stream(s) => {
+            if s.raw.is_unmaterialized_source_range(source) {
+                out.push(s.raw.clone());
+            }
+            for (_, v) in s.dict.iter() {
+                collect_lazy_streams(v, source, out, depth + 1);
+            }
+        }
+        Object::Array(a) => {
+            for v in a {
+                collect_lazy_streams(v, source, out, depth + 1);
+            }
+        }
+        Object::Dict(d) => {
+            for (_, v) in d.iter() {
+                collect_lazy_streams(v, source, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Nesting [`held_bytes`] walks: past the parser's own nesting limit, so every parsed object
 /// is measured in full.
 const OWNED_BYTES_DEPTH: usize = 256;
 
-/// What keeping `object` parsed costs: string and stream data that is not a view into `data`
-/// (the input file), and the parsed tree around it -- an [`Object`] per value and a key per
-/// dictionary entry. An object nested deeper than [`OWNED_BYTES_DEPTH`] cannot be measured and
-/// counts as too large to keep.
-///
-/// The tree counts. Measured by its strings and streams alone, a page dictionary carrying
-/// InDesign's `/PieceInfo` -- thousands of small numeric arrays, parsed into tens of thousands of
-/// values -- weighed nothing, so the caches kept a thousand of them: a 35 MB file held 1.5 GB
-/// (#5873).
-pub(crate) fn held_bytes(object: &Object, data: &Arc<Vec<u8>>, depth: usize) -> usize {
+/// What keeping `object` parsed costs: string and stream data that is not an unmaterialized
+/// view into `source` (the input file), and the parsed tree around it -- an [`Object`] per value
+/// and a key per dictionary entry. An object nested deeper than [`OWNED_BYTES_DEPTH`] cannot be
+/// measured and counts as too large to keep.
+pub(crate) fn held_bytes(object: &Object, source: &Arc<dyn CosSource>, depth: usize) -> usize {
     if depth > OWNED_BYTES_DEPTH {
         return usize::MAX;
     }
@@ -485,13 +530,13 @@ pub(crate) fn held_bytes(object: &Object, data: &Arc<Vec<u8>>, depth: usize) -> 
     // A key, its slot beside the value, and room in the index a large dictionary keeps.
     let entry = |key: &[u8]| key.len().saturating_add(std::mem::size_of::<(crate::cos::Name, Object)>()).saturating_add(16);
     let dict = |d: &crate::cos::Dict, start: usize| {
-        d.iter().fold(start, |n, (k, v)| n.saturating_add(entry(k)).saturating_add(held_bytes(v, data, depth + 1)))
+        d.iter().fold(start, |n, (k, v)| n.saturating_add(entry(k)).saturating_add(held_bytes(v, source, depth + 1)))
     };
     match object {
         Object::String(s) => node.saturating_add(s.bytes.len()),
         Object::Name(n) => node.saturating_add(n.len()),
-        Object::Stream(s) => dict(&s.dict, node.saturating_add(if s.raw.shares(data) { 0 } else { s.raw.len() })),
-        Object::Array(a) => a.iter().fold(node, |n, v| n.saturating_add(held_bytes(v, data, depth + 1))),
+        Object::Stream(s) => dict(&s.dict, node.saturating_add(if s.raw.shares_source(source) { 0 } else { s.raw.len() })),
+        Object::Array(a) => a.iter().fold(node, |n, v| n.saturating_add(held_bytes(v, source, depth + 1))),
         Object::Dict(d) => dict(d, node),
         _ => node,
     }
