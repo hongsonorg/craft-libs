@@ -690,6 +690,7 @@ fn write_full_to_rw<S: Read + Write + Seek>(
     let mut buffered = BufWriter::with_capacity(64 * 1024, sink);
     let mut writer = CountingWriter::new(&mut buffered, on_progress);
     writer.pos = body_len;
+    writer.last_reported = body_len;
     let end = write_xref_section(&mut writer, opts, &mut trailer, rows, next)?;
     writer.report_final();
     buffered.flush().map_err(io_err)?;
@@ -1893,5 +1894,24 @@ mod tests {
         let err =
             write_xref_stream_to(&mut writer, &mut trailer, BTreeMap::new(), u32::MAX).expect_err("must reject u32::MAX xref stream object number");
         assert!(matches!(err, CosError::Syntax { .. }));
+    }
+
+    #[test]
+    fn write_full_to_file_reports_final_progress_below_1mib() {
+        let doc = Document::open(Arc::new(build_sample_save_fixture())).unwrap();
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("craft_pdf_small_progress_{pid}.pdf"));
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = Guard(path.clone());
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        let mut updates = Vec::new();
+        let end = write_full_to_file_with_progress(&doc, &SaveOptions::default(), &mut file, |pos| updates.push(pos)).unwrap();
+        assert!(end < 1024 * 1024);
+        assert_eq!(updates.last().copied(), Some(end), "small streaming write must report exact final byte count");
     }
 }

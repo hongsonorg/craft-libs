@@ -1064,6 +1064,59 @@ impl Document {
         }
     }
 
+    fn try_adopt_nested(&self, obj: &Object) -> Result<Option<Object>, CosError> {
+        match obj {
+            Object::Stream(s) => {
+                let dict = match self.try_adopt_dict_entries(&s.dict)? {
+                    Some(d) => d,
+                    None if s.raw.borrows_other_than_source(&self.source) => s.dict.clone(),
+                    None => return Ok(None),
+                };
+                let raw = if s.raw.borrows_other_than_source(&self.source) {
+                    s.raw.try_detached().map_err(|e| CosError::Io(e.to_string()))?
+                } else {
+                    s.raw.clone()
+                };
+                Ok(Some(Object::Stream(crate::cos::object::Stream { dict, raw })))
+            }
+            Object::Dict(d) => Ok(self.try_adopt_dict_entries(d)?.map(Object::Dict)),
+            Object::Array(a) => {
+                let mut out: Option<Vec<Object>> = None;
+                for (i, item) in a.iter().enumerate() {
+                    if let Some(rep) = self.try_adopt_nested(item)? {
+                        let vec = out.get_or_insert_with(|| a.clone());
+                        vec[i] = rep;
+                    }
+                }
+                Ok(out.map(Object::Array))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn try_adopt_dict_entries(&self, dict: &Dict) -> Result<Option<Dict>, CosError> {
+        let mut out: Option<Dict> = None;
+        for (k, v) in dict.iter() {
+            if let Some(rep) = self.try_adopt_nested(v)? {
+                out.get_or_insert_with(|| dict.clone()).set(k.clone(), rep);
+            }
+        }
+        Ok(out)
+    }
+
+    fn try_adopt(&self, obj: Object) -> Result<Object, CosError> {
+        match obj {
+            Object::Stream(mut s) if s.raw.borrows_other_than_source(&self.source) => {
+                if let Some(d) = self.try_adopt_dict_entries(&s.dict)? {
+                    s.dict = d;
+                }
+                s.raw = s.raw.try_detached().map_err(|e| CosError::Io(e.to_string()))?;
+                Ok(Object::Stream(s))
+            }
+            other => Ok(self.try_adopt_nested(&other)?.unwrap_or(other)),
+        }
+    }
+
     /// Replace an object (keeping its generation).
     pub fn set(&mut self, r: ObjRef, obj: impl Into<Object>) {
         let obj = self.adopt(obj.into());
@@ -1165,7 +1218,10 @@ impl Document {
                 let same = saved_nums.binary_search(&num).is_ok()
                     && self.generation(num) == generation
                     && self.alternate_generation(ObjRef::new(num, generation)) == current.alternate_generation(ObjRef::new(num, generation))
-                    && saved_reader.try_get(ObjRef::new(num, generation))? == current_reader.try_get(ObjRef::new(num, generation))?;
+                    && objects_eq_fallible(
+                        saved_reader.try_get(ObjRef::new(num, generation))?.as_ref(),
+                        current_reader.try_get(ObjRef::new(num, generation))?.as_ref(),
+                    )?;
                 if !same {
                     changed.push(num);
                 }
@@ -1195,13 +1251,14 @@ impl Document {
         for num in changed {
             let generation = current.generation(num);
             let object = current_reader.try_get(ObjRef::new(num, generation))?;
-            if let Some(alias) = current.alternate_generation(ObjRef::new(num, generation)) {
-                let object = self.adopt((*object).clone());
-                self.overlay.insert(num, Slot::RepairedSet(generation, alias, Arc::new(object)));
-                self.next_num = self.next_num.max(num.saturating_add(1));
+            let object = self.try_adopt((*object).clone())?;
+            let slot = if let Some(alias) = current.alternate_generation(ObjRef::new(num, generation)) {
+                Slot::RepairedSet(generation, alias, Arc::new(object))
             } else {
-                self.set(ObjRef::new(num, generation), (*object).clone());
-            }
+                Slot::Set(generation, Arc::new(object))
+            };
+            self.overlay.insert(num, slot);
+            self.next_num = self.next_num.max(num.saturating_add(1));
         }
         *self.trailer_mut() = current.trailer().clone();
         Ok(())
@@ -1277,6 +1334,39 @@ impl Document {
     pub(super) fn root_is_catalog(&self) -> bool {
         let Some(r) = self.root() else { return false };
         matches!(self.try_get_reference(r).as_deref(), Ok(Object::Dict(d)) if d.name(b"Type") == Some(b"Catalog") || d.contains(b"Pages"))
+    }
+}
+
+fn dicts_eq_fallible(a: &Dict, b: &Dict) -> Result<bool, CosError> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+        if ka != kb || !objects_eq_fallible(va, vb)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn objects_eq_fallible(a: &Object, b: &Object) -> Result<bool, CosError> {
+    match (a, b) {
+        (Object::Stream(sa), Object::Stream(sb)) => {
+            Ok(dicts_eq_fallible(&sa.dict, &sb.dict)? && sa.raw.try_eq(&sb.raw).map_err(|e| CosError::Io(e.to_string()))?)
+        }
+        (Object::Dict(da), Object::Dict(db)) => dicts_eq_fallible(da, db),
+        (Object::Array(aa), Object::Array(ab)) => {
+            if aa.len() != ab.len() {
+                return Ok(false);
+            }
+            for (xa, xb) in aa.iter().zip(ab.iter()) {
+                if !objects_eq_fallible(xa, xb)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(a == b),
     }
 }
 

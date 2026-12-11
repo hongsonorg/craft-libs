@@ -2934,3 +2934,80 @@ fn windowed_parser_guards_64mib_limit_and_boundary_tokens() {
     let Object::Stream(s) = parsed_stm else { panic!("expected stream") };
     assert_eq!(&*s.raw, b"HELLO");
 }
+
+#[test]
+fn overlay_changes_from_paged_sources_keeps_streams_lazy_and_propagates_io_errors() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct ToggleFaultSource {
+        bytes: Vec<u8>,
+        fail: AtomicBool,
+        fail_range: std::ops::Range<u64>,
+    }
+
+    impl crate::cos::CosSource for ToggleFaultSource {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(off) = usize::try_from(offset) else { return Ok(0) };
+            let Some(rest) = self.bytes.get(off..) else { return Ok(0) };
+            let n = rest.len().min(dst.len());
+            if self.fail.load(Ordering::Relaxed) && offset < self.fail_range.end && offset.saturating_add(n as u64) > self.fail_range.start {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "injected I/O error"));
+            }
+            dst[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        }
+    }
+
+    let s1 = "S".repeat(160 * 1024);
+    let s2 = "T".repeat(8 * 1024);
+    let pdf = build(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /Contents [4 0 R 5 0 R] >>",
+            &format!("<< /Tag /S1 /Length {} >>\nstream\n{s1}\nendstream", s1.len()),
+            &format!("<< /Tag /S2 /Length {} >>\nstream\n{s2}\nendstream", s2.len()),
+        ],
+        "/Root 1 0 R",
+    );
+
+    let s1_start = pdf.windows(16).position(|w| w == b"SSSSSSSSSSSSSSSS").unwrap() as u64;
+    let s2_start = pdf.windows(16).position(|w| w == b"TTTTTTTTTTTTTTTT").unwrap() as u64;
+
+    let src_a = Arc::new(CountingPagedSource::new(pdf.clone()));
+    let src_b = Arc::new(ToggleFaultSource { bytes: pdf.clone(), fail: AtomicBool::new(false), fail_range: s1_start..(s1_start + s1.len() as u64) });
+
+    // (a) Comparing two distinct paged sources leaves untouched stream S1 unmaterialized on both sides.
+    let mut saved = Document::open_source(src_a.clone(), None).expect("open saved");
+    let current = Document::open_source(src_b.clone(), None).expect("open current");
+    saved.overlay_changes_from(&current).expect("overlay_changes_from succeeds");
+    assert!(saved.modified_objects().is_empty());
+    let saved_s1 = saved.try_get(4).expect("saved S1");
+    let cur_s1 = current.try_get(4).expect("current S1");
+    let Object::Stream(saved_stm) = &*saved_s1 else { panic!("expected saved stream S1") };
+    let Object::Stream(cur_stm) = &*cur_s1 else { panic!("expected current stream S1") };
+    assert!(!saved_stm.raw.is_materialized(), "saved S1 must remain unmaterialized");
+    assert!(!cur_stm.raw.is_materialized(), "current S1 must remain unmaterialized");
+    drop((saved_s1, cur_s1));
+
+    // (b) I/O failure while streaming-comparing S1 propagates Err(CosError::Io(_)).
+    src_b.fail.store(true, Ordering::Relaxed);
+    let mut saved_b = Document::open_source(src_a.clone(), None).expect("open saved_b");
+    let err = saved_b.overlay_changes_from(&current).expect_err("must propagate I/O error during comparison");
+    assert!(matches!(err, CosError::Io(_)), "expected CosError::Io, got {err:?}");
+
+    // (c) Dict-edited S2 must adopt payload via try_adopt; I/O failure on S2 payload fails instead of writing 0 bytes.
+    let src_c = Arc::new(ToggleFaultSource { bytes: pdf, fail: AtomicBool::new(false), fail_range: s2_start..(s2_start + s2.len() as u64) });
+    let mut current_c = Document::open_source(src_c.clone(), None).expect("open current_c");
+    current_c.update_dict(ObjRef::new(5, 0), |d| d.set(b"Edited".to_vec(), Object::Bool(true))).expect("edit S2 dict");
+    let mut saved_c = Document::open_source(src_a, None).expect("open saved_c");
+    src_c.fail.store(true, Ordering::Relaxed);
+    let err = saved_c.overlay_changes_from(&current_c).expect_err("must propagate I/O error during try_adopt");
+    assert!(matches!(err, CosError::Io(_)), "expected CosError::Io, got {err:?}");
+    assert!(!saved_c.modified_objects().contains(&5), "failed adopt must not insert partial/empty stream into overlay");
+}

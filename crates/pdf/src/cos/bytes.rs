@@ -352,6 +352,80 @@ impl Bytes {
     pub fn try_detached(&self) -> std::io::Result<Self> {
         self.try_as_slice().map(|s| Self::from(s.to_vec()))
     }
+
+    fn resident_slice(&self) -> Option<&[u8]> {
+        match &self.0 {
+            BytesInner::InMemory { buf, range } => Some(buf.get(range.clone()).unwrap_or_default()),
+            BytesInner::SourceRange { source, offset, len, cached } => {
+                if let Some(v) = cached.get()
+                    && Vec::len(v) == *len
+                {
+                    return Some(Vec::as_slice(v));
+                }
+                let slice = source.as_slice()?;
+                let start = usize::try_from(*offset).ok()?;
+                let end = start.checked_add(*len)?;
+                slice.get(start..end)
+            }
+        }
+    }
+
+    fn read_chunk<'a>(&'a self, pos: usize, take: usize, buf: &'a mut [u8]) -> std::io::Result<&'a [u8]> {
+        if let Some(s) = self.resident_slice() {
+            return s.get(pos..pos + take).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "stream range past end"));
+        }
+        match &self.0 {
+            BytesInner::SourceRange { source, offset, .. } => {
+                read_exact_at(source.as_ref(), offset.saturating_add(pos as u64), &mut buf[..take], true)?;
+                Ok(&buf[..take])
+            }
+            BytesInner::InMemory { buf: mem, range } => mem
+                .get(range.clone())
+                .unwrap_or_default()
+                .get(pos..pos + take)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "in-memory range past end")),
+        }
+    }
+
+    /// Streams unmaterialized `SourceRange` payloads in `<= 64 KiB` uncached chunks to compare
+    /// two byte views without populating `OnceLock` caches or masking I/O errors as inequality.
+    pub(crate) fn try_eq(&self, other: &Self) -> std::io::Result<bool> {
+        let total = self.len();
+        if total != other.len() {
+            return Ok(false);
+        }
+        if total == 0 {
+            return Ok(true);
+        }
+        match (&self.0, &other.0) {
+            (BytesInner::InMemory { buf: a, range: ra }, BytesInner::InMemory { buf: b, range: rb }) if Arc::ptr_eq(a, b) && ra == rb => {
+                return Ok(true);
+            }
+            (BytesInner::SourceRange { source: sa, offset: oa, len: la, .. }, BytesInner::SourceRange { source: sb, offset: ob, len: lb, .. })
+                if same_source(sa, sb) && oa == ob && la == lb =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if let (Some(a), Some(b)) = (self.resident_slice(), other.resident_slice()) {
+            return Ok(a == b);
+        }
+        let chunk_len = total.min(STREAM_WRITE_CHUNK_BYTES);
+        let mut buf_a = if self.resident_slice().is_none() { vec![0u8; chunk_len] } else { Vec::new() };
+        let mut buf_b = if other.resident_slice().is_none() { vec![0u8; chunk_len] } else { Vec::new() };
+        let mut pos = 0usize;
+        while pos < total {
+            let take = (total - pos).min(chunk_len);
+            let a_chunk = self.read_chunk(pos, take, &mut buf_a)?;
+            let b_chunk = other.read_chunk(pos, take, &mut buf_b)?;
+            if a_chunk != b_chunk {
+                return Ok(false);
+            }
+            pos += take;
+        }
+        Ok(true)
+    }
 }
 
 impl From<Vec<u8>> for Bytes {
