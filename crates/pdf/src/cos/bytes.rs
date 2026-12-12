@@ -258,7 +258,7 @@ impl Bytes {
     pub(crate) fn borrows_other_than(&self, owner: &Arc<Vec<u8>>) -> bool {
         match &self.0 {
             BytesInner::InMemory { buf, range } => range.len() < Vec::len(buf) && !Arc::ptr_eq(buf, owner),
-            BytesInner::SourceRange { cached, .. } => cached.get().is_none(),
+            BytesInner::SourceRange { .. } => true,
         }
     }
 
@@ -266,7 +266,7 @@ impl Bytes {
     pub(crate) fn borrows_other_than_source(&self, owner: &Arc<dyn CosSource>) -> bool {
         match &self.0 {
             BytesInner::InMemory { buf, range } => range.len() < Vec::len(buf) && !owner.as_arc_vec().is_some_and(|v| Arc::ptr_eq(buf, v)),
-            BytesInner::SourceRange { source, cached, .. } => cached.get().is_none() && !same_source(source, owner),
+            BytesInner::SourceRange { source, .. } => !same_source(source, owner),
         }
     }
 
@@ -345,11 +345,23 @@ impl Bytes {
 
     /// The same bytes, in a buffer of their own.
     pub(crate) fn detached(&self) -> Self {
+        if let BytesInner::SourceRange { len, cached, .. } = &self.0
+            && let Some(v) = cached.get()
+            && Vec::len(v) == *len
+        {
+            return Self::from(Arc::clone(v));
+        }
         Self::from(self.to_vec())
     }
 
     /// Fallible version of [`Self::detached`], propagating any I/O failure from a `SourceRange`.
     pub fn try_detached(&self) -> std::io::Result<Self> {
+        if let BytesInner::SourceRange { len, cached, .. } = &self.0
+            && let Some(v) = cached.get()
+            && Vec::len(v) == *len
+        {
+            return Ok(Self::from(Arc::clone(v)));
+        }
         self.try_as_slice().map(|s| Self::from(s.to_vec()))
     }
 
@@ -458,20 +470,7 @@ impl AsRef<[u8]> for Bytes {
 
 impl PartialEq for Bytes {
     fn eq(&self, other: &Self) -> bool {
-        if self.len() != other.len() {
-            return false;
-        }
-        match (&self.0, &other.0) {
-            (BytesInner::InMemory { buf: a, range: ra }, BytesInner::InMemory { buf: b, range: rb }) => {
-                (Arc::ptr_eq(a, b) && ra == rb) || (**self == **other)
-            }
-            (BytesInner::SourceRange { source: sa, offset: oa, len: la, .. }, BytesInner::SourceRange { source: sb, offset: ob, len: lb, .. })
-                if same_source(sa, sb) && oa == ob && la == lb =>
-            {
-                true
-            }
-            _ => matches!((self.try_as_slice(), other.try_as_slice()), (Ok(a), Ok(b)) if a == b),
-        }
+        self.try_eq(other).unwrap_or(false)
     }
 }
 
@@ -543,5 +542,52 @@ mod tests {
         assert_eq!(&*lazy, b"STREAM_PAYLOAD");
         assert!(lazy.is_materialized(), "Deref populates OnceLock");
         assert!(!lazy.shares_source(&payload));
+    }
+
+    #[test]
+    fn materialized_source_range_detaches_without_retaining_foreign_source() {
+        let source_a: Arc<dyn CosSource> = Arc::new(DummyPaged(b"prefixCACHED_STREAM_BYTESsuffix".to_vec()));
+        let source_b: Arc<dyn CosSource> = Arc::new(DummyPaged(b"other".to_vec()));
+        let mut lazy = Some(Bytes::from_source_range(&source_a, 6, 19).expect("in range"));
+        let lazy_ref = lazy.as_ref().expect("present");
+        let cached_ptr = lazy_ref.try_as_slice().expect("materialize").as_ptr();
+        assert!(lazy_ref.is_materialized());
+        assert_eq!(Arc::strong_count(&source_a), 2);
+        assert!(lazy_ref.borrows_other_than(&Arc::new(Vec::new())));
+        assert!(!lazy_ref.borrows_other_than_source(&source_a));
+        assert!(lazy_ref.borrows_other_than_source(&source_b));
+
+        let detached = lazy_ref.detached();
+        let try_detached = lazy_ref.try_detached().expect("try_detached");
+        assert_eq!(detached.as_ptr(), cached_ptr, "detached should reuse cached Arc<Vec<u8>> in O(1)");
+        assert_eq!(try_detached.as_ptr(), cached_ptr, "try_detached should reuse cached Arc<Vec<u8>> in O(1)");
+        assert!(!detached.borrows_other_than_source(&source_b));
+        assert!(!try_detached.borrows_other_than_source(&source_b));
+
+        drop(lazy.take());
+        assert_eq!(Arc::strong_count(&source_a), 1, "detaching must drop foreign CosSource reference");
+        assert_eq!(&*detached, b"CACHED_STREAM_BYTES");
+        assert_eq!(&*try_detached, b"CACHED_STREAM_BYTES");
+    }
+
+    #[test]
+    fn partial_eq_across_distinct_sources_streams_without_materializing() {
+        let data = vec![0x5Au8; 96 * 1024];
+        let mut diff_data = data.clone();
+        diff_data[80 * 1024] = 0xA5;
+
+        let source_a: Arc<dyn CosSource> = Arc::new(DummyPaged(data.clone()));
+        let source_b: Arc<dyn CosSource> = Arc::new(DummyPaged(data));
+        let source_c: Arc<dyn CosSource> = Arc::new(DummyPaged(diff_data));
+
+        let view_a = Bytes::from_source_range(&source_a, 0, 96 * 1024).expect("range a");
+        let view_b = Bytes::from_source_range(&source_b, 0, 96 * 1024).expect("range b");
+        let view_c = Bytes::from_source_range(&source_c, 0, 96 * 1024).expect("range c");
+
+        assert!(view_a == view_b);
+        assert!(view_a != view_c);
+        assert!(!view_a.is_materialized(), "eq must not populate OnceLock on source_a");
+        assert!(!view_b.is_materialized(), "eq must not populate OnceLock on source_b");
+        assert!(!view_c.is_materialized(), "eq must not populate OnceLock on source_c");
     }
 }
